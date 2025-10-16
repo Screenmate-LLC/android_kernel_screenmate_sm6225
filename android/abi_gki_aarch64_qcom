@@ -2667,6 +2667,7 @@
   usb_role_switch_find_by_fwnode
   usb_role_switch_get_drvdata
   usb_role_switch_register
+  usb_role_switch_get_role
   usb_role_switch_set_role
   usb_role_switch_unregister
   usb_set_device_state
