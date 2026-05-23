@@ -514,4 +514,8 @@ config ARCH_ZYNQMP
 	help
 	  This enables support for Xilinx ZynqMP Family
 
+config TARGET_PRODUCT_SCREENMATE_ONE
+	bool "Target product is Screenmate One"
+	default n
+
 endmenu
