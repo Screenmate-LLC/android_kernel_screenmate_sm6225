@@ -4187,7 +4187,8 @@ static int dwc3_msm_resume(struct dwc3_msm *mdwc)
 
 	pm_stay_awake(mdwc->dev);
 
-	if (mdwc->in_host_mode && mdwc->max_rh_port_speed == USB_SPEED_HIGH)
+	if (mdwc->in_host_mode && mdwc->max_rh_port_speed == USB_SPEED_HIGH &&
+	    !mdwc->disable_host_ssphy_powerdown)
 		dwc3_msm_update_bus_bw(mdwc, BUS_VOTE_SVS);
 	else
 		dwc3_msm_update_bus_bw(mdwc, mdwc->default_bus_vote);
@@ -6823,7 +6824,9 @@ static int dwc3_msm_host_notifier(struct notifier_block *nb,
 					"set hs core clk rate %ld\n",
 					mdwc->core_clk_rate_hs);
 				mdwc->max_rh_port_speed = USB_SPEED_HIGH;
-				dwc3_msm_update_bus_bw(mdwc, BUS_VOTE_SVS);
+				if (!mdwc->disable_host_ssphy_powerdown)
+					dwc3_msm_update_bus_bw(mdwc,
+							       BUS_VOTE_SVS);
 				dwc3_msm_host_ss_powerdown(mdwc);
 
 				if (mdwc->wcd_usbss)
