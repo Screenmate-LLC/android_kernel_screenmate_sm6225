@@ -161,6 +161,7 @@ config USB_DWC3_XILINX
 config USB_DWC3_MSM
 	tristate "QTI MSM Platforms"
 	depends on ARCH_QCOM || COMPILE_TEST
+	select TYPEC
 	help
 	  Applicable to QTI MSM Platforms with DesignWare Core
 	  USB3 IP.

@@ -45,6 +45,7 @@
 #include <linux/reset.h>
 #include <linux/usb/dwc3-msm.h>
 #include <linux/usb/role.h>
+#include <linux/usb/typec_mux.h>
 #include <linux/usb/redriver.h>
 #include <linux/soc/qcom/wcd939x-i2c.h>
 
@@ -605,6 +606,11 @@ struct dwc3_msm {
 
 	struct usb_role_switch *role_switch;
 	struct usb_role_switch *dwc3_drd_sw;
+	struct typec_switch	*orientation_sw;
+	struct work_struct	orientation_work;
+	struct work_struct	orientation_restart_work;
+	unsigned int		typec_lane_req;
+	unsigned int		typec_lane;
 	bool			ss_release_called;
 	int			orientation_override;
 
@@ -3608,6 +3614,8 @@ static void dwc3_set_ssphy_orientation_flag(struct dwc3_msm *mdwc)
 			mdwc->ss_phy->flags |= PHY_LANE_A;
 		else
 			mdwc->ss_phy->flags |= PHY_LANE_B;
+	} else if (mdwc->typec_lane) {
+		mdwc->ss_phy->flags |= mdwc->typec_lane;
 	} else {
 		if (mdwc->extcon && mdwc->polarity_idx != -1) {
 			if (mdwc->vbus_active && !mdwc->in_restart) {
@@ -5134,6 +5142,110 @@ static int dwc3_msm_usb_role_switch_set_role(struct usb_role_switch *sw, enum us
 	return dwc3_msm_set_role(mdwc, role);
 }
 
+/*
+ * The lane select is only latched by a PHY init. Park the SS root port on
+ * the UTMI clock meanwhile, the HS port keeps running.
+ */
+static int dwc3_msm_host_ss_lane_switch(struct dwc3_msm *mdwc)
+{
+	u32 reg;
+	int ret;
+
+	/* The PHY can't complete its init while it is suspended to P3 */
+	dwc3_msm_write_reg_field(mdwc->base, DWC3_GUSB3PIPECTL(0),
+			DWC3_GUSB3PIPECTL_SUSPHY, 0);
+
+	reg = dwc3_msm_read_reg(mdwc->base, DWC_EXTRA_INPUT_6);
+	reg |= DWC_EXTRA_INPUT_6_HOST_U3_PORT_DISABLE;
+	dwc3_msm_write_reg(mdwc->base, DWC_EXTRA_INPUT_6, reg);
+	dwc3_msm_switch_utmi(mdwc, 1);
+
+	dwc3_set_ssphy_orientation_flag(mdwc);
+	ret = usb_phy_init(mdwc->ss_phy);
+	if (ret)
+		return ret;
+
+	dwc3_msm_switch_utmi(mdwc, 0);
+	reg &= ~DWC_EXTRA_INPUT_6_HOST_U3_PORT_DISABLE;
+	dwc3_msm_write_reg(mdwc->base, DWC_EXTRA_INPUT_6, reg);
+
+	dwc3_msm_write_reg_field(mdwc->base, DWC3_GUSB3PIPECTL(0),
+			DWC3_GUSB3PIPECTL_SUSPHY, 1);
+
+	return 0;
+}
+
+static void dwc3_msm_orientation_work(struct work_struct *w)
+{
+	struct dwc3_msm *mdwc = container_of(w, struct dwc3_msm,
+						orientation_work);
+	unsigned int lane = READ_ONCE(mdwc->typec_lane_req);
+	u32 reg;
+	int ret;
+
+	if (lane == mdwc->typec_lane)
+		return;
+
+	mdwc->typec_lane = lane;
+	dbg_log_string("typec lane:%s host:%d\n",
+			lane == PHY_LANE_A ? "A" : "B", mdwc->in_host_mode);
+
+	/* Outside of an SS session the next SS PHY init applies it */
+	if (mdwc->dp_state != DP_NONE ||
+	    dwc3_msm_get_max_speed(mdwc) < USB_SPEED_SUPER)
+		return;
+
+	if (!mdwc->in_host_mode) {
+		/* The gadget restart goes through an SS PHY init */
+		if (mdwc->in_device_mode) {
+			pm_runtime_resume(mdwc->dev);
+			schedule_work(&mdwc->restart_usb_work);
+		}
+		return;
+	}
+
+	ret = pm_runtime_resume_and_get(mdwc->dev);
+	if (ret < 0) {
+		dev_err(mdwc->dev, "%s: pm_runtime_resume_and_get failed: %d\n",
+			__func__, ret);
+		return;
+	}
+
+	/* SS PHY is powered down by dwc3_msm_host_ss_powerdown() */
+	reg = dwc3_msm_read_reg(mdwc->base, DWC_EXTRA_INPUT_6);
+	if (reg & DWC_EXTRA_INPUT_6_HOST_U3_PORT_DISABLE)
+		goto out;
+
+	ret = dwc3_msm_host_ss_lane_switch(mdwc);
+	if (ret) {
+		/* The SS PHY is off now, only a host restart recovers it */
+		dev_err(mdwc->dev,
+			"SS PHY lane switch failed: %d, restarting host\n", ret);
+		queue_work(system_long_wq, &mdwc->orientation_restart_work);
+	}
+
+out:
+	pm_runtime_mark_last_busy(mdwc->dev);
+	pm_runtime_put_autosuspend(mdwc->dev);
+}
+
+static int dwc3_msm_orientation_switch_set(struct typec_switch *sw,
+					   enum typec_orientation orientation)
+{
+	struct dwc3_msm *mdwc = typec_switch_get_drvdata(sw);
+
+	/* Nothing to reconfigure on detach, keep the last lane */
+	if (orientation == TYPEC_ORIENTATION_NONE)
+		return 0;
+
+	WRITE_ONCE(mdwc->typec_lane_req,
+		   orientation == TYPEC_ORIENTATION_REVERSE ?
+				PHY_LANE_B : PHY_LANE_A);
+	queue_work(mdwc->sm_usb_wq, &mdwc->orientation_work);
+
+	return 0;
+}
+
 static ssize_t orientation_show(struct device *dev,
 		struct device_attribute *attr, char *buf)
 {
@@ -5724,6 +5836,19 @@ exit:
 	return ret;
 }
 
+/* Can't run on sm_usb_wq, stopping the host flushes it */
+static void dwc3_msm_orientation_restart_work(struct work_struct *w)
+{
+	struct dwc3_msm *mdwc = container_of(w, struct dwc3_msm,
+						orientation_restart_work);
+
+	mutex_lock(&mdwc->role_switch_mutex);
+	if (mdwc->id_state == DWC3_ID_GROUND &&
+	    !dwc3_start_stop_host(mdwc, false))
+		dwc3_start_stop_host(mdwc, true);
+	mutex_unlock(&mdwc->role_switch_mutex);
+}
+
 static int dwc3_msm_restart_usb_gadget(struct dwc3_msm *mdwc)
 {
 	unsigned int timeout = 50;
@@ -6261,6 +6386,9 @@ static int dwc3_msm_probe(struct platform_device *pdev)
 	INIT_WORK(&mdwc->resume_work, dwc3_resume_work);
 	INIT_WORK(&mdwc->restart_usb_work, dwc3_restart_usb_work);
 	INIT_WORK(&mdwc->sm_work, dwc3_otg_sm_work);
+	INIT_WORK(&mdwc->orientation_work, dwc3_msm_orientation_work);
+	INIT_WORK(&mdwc->orientation_restart_work,
+			dwc3_msm_orientation_restart_work);
 	INIT_DELAYED_WORK(&mdwc->perf_vote_work, msm_dwc3_perf_vote_work);
 
 	dwc3_msm_debug_init(mdwc);
@@ -6479,6 +6607,21 @@ static int dwc3_msm_probe(struct platform_device *pdev)
 		}
 	}
 
+	if (of_property_read_bool(node, "orientation-switch")) {
+		struct typec_switch_desc sw_desc = {
+			.fwnode = dev_fwnode(&pdev->dev),
+			.set = dwc3_msm_orientation_switch_set,
+			.drvdata = mdwc,
+		};
+
+		mdwc->orientation_sw = typec_switch_register(mdwc->dev,
+								&sw_desc);
+		if (IS_ERR(mdwc->orientation_sw)) {
+			ret = PTR_ERR(mdwc->orientation_sw);
+			goto put_dwc3;
+		}
+	}
+
 	dwc3_msm_get_apsd_source(mdwc);
 
 	if (of_property_read_bool(node, "extcon")) {
@@ -6551,6 +6694,7 @@ static int dwc3_msm_probe(struct platform_device *pdev)
 	return 0;
 
 put_dwc3:
+	typec_switch_unregister(mdwc->orientation_sw);
 	usb_role_switch_unregister(mdwc->role_switch);
 	for (i = 0; i < ARRAY_SIZE(mdwc->icc_paths); i++)
 		icc_put(mdwc->icc_paths[i]);
@@ -6579,6 +6723,9 @@ static int dwc3_msm_remove(struct platform_device *pdev)
 	struct dwc3 *dwc = platform_get_drvdata(mdwc->dwc3);
 	int i, ret_pm;
 
+	typec_switch_unregister(mdwc->orientation_sw);
+	cancel_work_sync(&mdwc->orientation_work);
+	cancel_work_sync(&mdwc->orientation_restart_work);
 	usb_role_switch_unregister(mdwc->role_switch);
 
 	if (mdwc->dpdm_nb.notifier_call) {
