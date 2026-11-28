@@ -86,6 +86,11 @@ struct fusb302_chip {
 	int gpio_int_n_irq;
 	struct extcon_dev *extcon;
 
+	/* board USB role, see fusb302_board_is_host() */
+	struct extcon_dev *role_extcon;
+	struct notifier_block role_nb;
+	struct work_struct role_work;
+
 	struct workqueue_struct *wq;
 	struct delayed_work bc_lvl_handler;
 
@@ -421,6 +426,18 @@ static int tcpm_init(struct tcpc_dev *dev)
 	return ret;
 }
 
+/*
+ * In the USB host role the board supplies VBUS itself, whatever the port
+ * state is: the port can only be a source and VBUSOK tells nothing about the
+ * partner. In the device role there is no VBUS to supply, so the port can
+ * only be a sink.
+ */
+static bool fusb302_board_is_host(struct fusb302_chip *chip)
+{
+	return chip->role_extcon &&
+	       extcon_get_state(chip->role_extcon, EXTCON_USB_HOST) > 0;
+}
+
 static int tcpm_get_vbus(struct tcpc_dev *dev)
 {
 	struct fusb302_chip *chip = container_of(dev, struct fusb302_chip,
@@ -428,7 +445,10 @@ static int tcpm_get_vbus(struct tcpc_dev *dev)
 	int ret = 0;
 
 	mutex_lock(&chip->lock);
-	ret = chip->vbus_present ? 1 : 0;
+	if (fusb302_board_is_host(chip))
+		ret = chip->vbus_on ? 1 : 0;
+	else
+		ret = chip->vbus_present ? 1 : 0;
 	mutex_unlock(&chip->lock);
 
 	return ret;
@@ -758,6 +778,7 @@ static int tcpm_set_vbus(struct tcpc_dev *dev, bool on, bool charge)
 {
 	struct fusb302_chip *chip = container_of(dev, struct fusb302_chip,
 						 tcpc_dev);
+	bool notify = false;
 	int ret = 0;
 
 	mutex_lock(&chip->lock);
@@ -775,6 +796,8 @@ static int tcpm_set_vbus(struct tcpc_dev *dev, bool on, bool charge)
 		}
 		chip->vbus_on = on;
 		fusb302_log(chip, "vbus := %s", on ? "On" : "Off");
+		/* VBUSOK doesn't follow, the requested state is reported */
+		notify = fusb302_board_is_host(chip);
 	}
 	if (chip->charge_on == charge)
 		fusb302_log(chip, "charge is already %s",
@@ -784,6 +807,9 @@ static int tcpm_set_vbus(struct tcpc_dev *dev, bool on, bool charge)
 
 done:
 	mutex_unlock(&chip->lock);
+
+	if (notify && chip->tcpm_port)
+		tcpm_vbus_change(chip->tcpm_port);
 
 	return ret;
 }
@@ -939,6 +965,10 @@ static int tcpm_start_toggling(struct tcpc_dev *dev,
 		mode = TOGGLING_MODE_DRP;
 		break;
 	}
+
+	if (chip->role_extcon)
+		mode = fusb302_board_is_host(chip) ? TOGGLING_MODE_SRC :
+						     TOGGLING_MODE_SNK;
 
 	mutex_lock(&chip->lock);
 	ret = fusb302_set_src_current(chip, cc_src_current[cc]);
@@ -1542,7 +1572,8 @@ static void fusb302_irq_work(struct work_struct *work)
 			    vbus_present ? "On" : "Off");
 		if (vbus_present != chip->vbus_present) {
 			chip->vbus_present = vbus_present;
-			tcpm_vbus_change(chip->tcpm_port);
+			if (!fusb302_board_is_host(chip))
+				tcpm_vbus_change(chip->tcpm_port);
 		}
 	}
 
@@ -1609,7 +1640,8 @@ static void fusb302_irq_work(struct work_struct *work)
 		}
 	}
 
-	if (interrupta & FUSB_REG_INTERRUPTA_HARDRESET) {
+	/* Masked while PD RX is off, but still latched for the next interrupt */
+	if ((interrupta & FUSB_REG_INTERRUPTA_HARDRESET) && chip->pd_rx_on) {
 		fusb302_log(chip, "IRQ: PD received hardreset");
 		ret = fusb302_pd_reset(chip);
 		if (ret < 0) {
@@ -1685,12 +1717,33 @@ static struct fwnode_handle *fusb302_fwnode_get(struct device *dev)
 	return fwnode;
 }
 
+static void fusb302_role_work(struct work_struct *work)
+{
+	struct fusb302_chip *chip = container_of(work, struct fusb302_chip,
+						 role_work);
+
+	/* Restart the port in the power role the board allows now */
+	tcpm_tcpc_reset(chip->tcpm_port);
+}
+
+static int fusb302_role_notifier(struct notifier_block *nb,
+				 unsigned long event, void *ptr)
+{
+	struct fusb302_chip *chip = container_of(nb, struct fusb302_chip,
+						 role_nb);
+
+	schedule_work(&chip->role_work);
+
+	return NOTIFY_DONE;
+}
+
 static int fusb302_probe(struct i2c_client *client,
 			 const struct i2c_device_id *id)
 {
 	struct fusb302_chip *chip;
 	struct i2c_adapter *adapter = client->adapter;
 	struct device *dev = &client->dev;
+	struct device_node *role_node;
 	const char *name;
 	int ret = 0;
 
@@ -1724,12 +1777,22 @@ static int fusb302_probe(struct i2c_client *client,
 	if (IS_ERR(chip->vbus))
 		return PTR_ERR(chip->vbus);
 
+	role_node = of_parse_phandle(dev->of_node,
+				     "screenmate,usb-role-extcon", 0);
+	if (role_node) {
+		chip->role_extcon = extcon_find_edev_by_node(role_node);
+		of_node_put(role_node);
+		if (IS_ERR(chip->role_extcon))
+			return PTR_ERR(chip->role_extcon);
+	}
+
 	chip->wq = create_singlethread_workqueue(dev_name(chip->dev));
 	if (!chip->wq)
 		return -ENOMEM;
 
 	spin_lock_init(&chip->irq_lock);
 	INIT_WORK(&chip->irq_work, fusb302_irq_work);
+	INIT_WORK(&chip->role_work, fusb302_role_work);
 	INIT_DELAYED_WORK(&chip->bc_lvl_handler, fusb302_bc_lvl_handler_work);
 	init_tcpc_dev(&chip->tcpc_dev);
 	fusb302_debugfs_init(chip);
@@ -1764,11 +1827,26 @@ static int fusb302_probe(struct i2c_client *client,
 		dev_err(dev, "cannot request IRQ for GPIO Int_N, ret=%d", ret);
 		goto tcpm_unregister_port;
 	}
+
+	if (chip->role_extcon) {
+		chip->role_nb.notifier_call = fusb302_role_notifier;
+		ret = extcon_register_notifier(chip->role_extcon,
+					       EXTCON_USB_HOST, &chip->role_nb);
+		if (ret < 0) {
+			dev_err(dev, "cannot register role notifier, ret=%d",
+				ret);
+			goto free_irq;
+		}
+	}
+
 	enable_irq_wake(chip->gpio_int_n_irq);
 	i2c_set_clientdata(client, chip);
 
 	return ret;
 
+free_irq:
+	free_irq(chip->gpio_int_n_irq, chip);
+	chip->role_extcon = NULL;
 tcpm_unregister_port:
 	tcpm_unregister_port(chip->tcpm_port);
 	fwnode_handle_put(chip->tcpc_dev.fwnode);
@@ -1783,6 +1861,12 @@ static int fusb302_remove(struct i2c_client *client)
 {
 	struct fusb302_chip *chip = i2c_get_clientdata(client);
 
+	if (chip->role_extcon)
+		extcon_unregister_notifier(chip->role_extcon, EXTCON_USB_HOST,
+					   &chip->role_nb);
+	cancel_work_sync(&chip->role_work);
+	/* tcpm_unregister_port() sets VBUS with the port worker already gone */
+	chip->role_extcon = NULL;
 	disable_irq_wake(chip->gpio_int_n_irq);
 	free_irq(chip->gpio_int_n_irq, chip);
 	cancel_work_sync(&chip->irq_work);
