@@ -617,6 +617,8 @@ static int adc_tm5_probe(struct platform_device *pdev)
 		return ret;
 	}
 
+	platform_set_drvdata(pdev, adc_tm);
+
 	ret = adc_tm5_register_tzd(adc_tm, true);
 	if (ret) {
 		dev_err(dev, "tzd register failed\n");
@@ -626,6 +628,22 @@ static int adc_tm5_probe(struct platform_device *pdev)
 	return devm_request_threaded_irq(dev, irq, NULL, adc_tm5_isr,
 					 IRQF_ONESHOT, "pm-adc-tm5", adc_tm);
 }
+
+/* PMIC is reset on hibernation exit; channels are set up again by set_trips */
+static int __maybe_unused adc_tm5_restore(struct device *dev)
+{
+	struct adc_tm5_chip *adc_tm = dev_get_drvdata(dev);
+
+	/* Not set for the IIO-only variant, which has no hardware setup */
+	if (!adc_tm)
+		return 0;
+
+	return adc_tm5_init(adc_tm);
+}
+
+static const struct dev_pm_ops adc_tm5_pm_ops = {
+	.restore = pm_sleep_ptr(adc_tm5_restore),
+};
 
 static const struct of_device_id adc_tm5_match_table[] = {
 	{
@@ -644,6 +662,7 @@ static struct platform_driver adc_tm5_driver = {
 	.driver = {
 		.name = "qcom-spmi-adc-tm5",
 		.of_match_table = adc_tm5_match_table,
+		.pm = &adc_tm5_pm_ops,
 	},
 	.probe = adc_tm5_probe,
 };

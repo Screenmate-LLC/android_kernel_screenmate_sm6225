@@ -1912,12 +1912,68 @@ static const struct of_device_id spmi_pmic_arb_match_table[] = {
 };
 MODULE_DEVICE_TABLE(of, spmi_pmic_arb_match_table);
 
+/*
+ * PMIC and arbiter are reset on hibernation exit and lose the interrupt
+ * configuration. Reprogram it before the PM core unmasks the interrupts.
+ */
+static int __maybe_unused spmi_pmic_arb_restore_noirq(struct device *dev)
+{
+	struct spmi_controller *ctrl = dev_get_drvdata(dev);
+	struct spmi_pmic_arb *pmic_arb = spmi_controller_get_drvdata(ctrl);
+	struct irq_data *d;
+	unsigned int irq, type;
+	u16 apid, ppid;
+	u8 id, clr;
+
+	if (!pmic_arb->domain)
+		return 0;
+
+	for (apid = pmic_arb->min_apid; apid <= pmic_arb->max_apid; apid++) {
+		if (pmic_arb->apid_data[apid].irq_ee != pmic_arb->ee)
+			continue;
+
+		ppid = pmic_arb->apid_data[apid].ppid;
+		for (id = 0; id < 8; id++) {
+			irq = irq_find_mapping(pmic_arb->domain,
+					       spec_to_hwirq(ppid >> 8, ppid,
+							     id, apid));
+			if (!irq || !irq_has_action(irq))
+				continue;
+
+			d = irq_domain_get_irq_data(pmic_arb->domain, irq);
+			type = irqd_get_trigger_type(d);
+			if (type == IRQ_TYPE_NONE)
+				continue;
+
+			if (pmic_arb->mid != EINVAL)
+				qpnpint_spmi_write(d, QPNPINT_REG_MID_SEL,
+						   &pmic_arb->mid, 1);
+
+			qpnpint_irq_set_type(d, type);
+
+			clr = BIT(id);
+			qpnpint_spmi_write(d, QPNPINT_REG_LATCHED_CLR, &clr, 1);
+
+			/* Left unmasked over hibernation: wakeup or lazy disable */
+			if (!irqd_irq_masked(d))
+				qpnpint_irq_unmask(d);
+		}
+	}
+
+	return 0;
+}
+
+static const struct dev_pm_ops spmi_pmic_arb_pm_ops = {
+	.restore_noirq = pm_sleep_ptr(spmi_pmic_arb_restore_noirq),
+};
+
 static struct platform_driver spmi_pmic_arb_driver = {
 	.probe		= spmi_pmic_arb_probe,
 	.remove		= spmi_pmic_arb_remove,
 	.driver		= {
 		.name	= "spmi_pmic_arb",
 		.of_match_table = spmi_pmic_arb_match_table,
+		.pm	= &spmi_pmic_arb_pm_ops,
 		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 };

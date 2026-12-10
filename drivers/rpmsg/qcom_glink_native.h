@@ -32,8 +32,17 @@ struct qcom_glink_pipe {
 struct qcom_glink;
 extern const struct dev_pm_ops glink_native_pm_ops;
 
-#if IS_ENABLED(CONFIG_DEEPSLEEP) && IS_ENABLED(CONFIG_RPMSG_QCOM_GLINK_RPM)
+/*
+ * RPM cold boots on deep sleep exit and on hibernation restore, so its
+ * edge has to be brought up again ("quickboot") under the live rpm-smd.
+ */
+#define GLINK_RPM_QUICKBOOT \
+	(IS_ENABLED(CONFIG_RPMSG_QCOM_GLINK_RPM) && \
+	 (IS_ENABLED(CONFIG_DEEPSLEEP) || IS_ENABLED(CONFIG_HIBERNATION)))
+
+#if GLINK_RPM_QUICKBOOT
 void glink_rpm_ready_wait(void);
+void glink_rpm_quickboot_prepare(void);
 #endif
 
 struct qcom_glink *qcom_glink_native_probe(struct device *dev,

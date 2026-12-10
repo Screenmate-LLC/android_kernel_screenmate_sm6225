@@ -1558,7 +1558,30 @@ static int qcom_smd_rpm_suspend(struct device *dev)
 	return 0;
 }
 
+/*
+ * RPM cold boots on hibernation exit. Make the restored image reject
+ * requests until glink re-opens the channel (qcom_smd_rpm_quickboot()).
+ */
+static int qcom_smd_rpm_freeze_noirq(struct device *dev)
+{
+	if (!standalone)
+		probe_status = -EPROBE_DEFER;
+
+	return 0;
+}
+
+/* Snapshot is taken, RPM is still alive for writing the image */
+static int qcom_smd_rpm_thaw_noirq(struct device *dev)
+{
+	if (!standalone)
+		probe_status = 0;
+
+	return 0;
+}
+
 static const struct dev_pm_ops qcom_smd_rpm_dev_pm_ops = {
+	.freeze_noirq = qcom_smd_rpm_freeze_noirq,
+	.thaw_noirq = qcom_smd_rpm_thaw_noirq,
 	.poweroff_noirq = qcom_smd_rpm_suspend,
 };
 
@@ -1670,6 +1693,8 @@ static int qcom_smd_rpm_probe(struct rpmsg_device *rpdev)
 	rpm->irq = irq;
 
 	if (of_find_property(p, "power-domains", NULL)) {
+		/* Active children must not keep the cluster power domain on */
+		pm_suspend_ignore_children(&rpm_device->dev, true);
 		pm_runtime_enable(&rpm_device->dev);
 		rpm->genpd_nb.notifier_call = rpm_smd_power_cb;
 		ret = dev_pm_genpd_add_notifier(&rpm_device->dev, &rpm->genpd_nb);
@@ -1684,7 +1709,11 @@ static int qcom_smd_rpm_probe(struct rpmsg_device *rpdev)
 	init_completion(&rpm->ack);
 
 skip_init:
-	probe_status = of_platform_populate(p, NULL, NULL, &rpdev->dev);
+	/*
+	 * Not under rpdev: glink replaces it on hibernation exit, the children
+	 * would be left with a parent that is gone.
+	 */
+	probe_status = of_platform_populate(p, NULL, NULL, &rpm_device->dev);
 
 	if (standalone)
 		pr_info("RPM running in standalone mode\n");

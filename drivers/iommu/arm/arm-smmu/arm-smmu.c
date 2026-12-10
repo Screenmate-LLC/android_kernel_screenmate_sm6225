@@ -4110,6 +4110,15 @@ static int __maybe_unused arm_smmu_pm_resume(struct device *dev)
 	return ret;
 }
 
+/*
+ * For the system sleep phases that run with runtime PM disabled, where
+ * pm_runtime_suspended() is always false. Only SMMUs with a GDSC use runtime PM.
+ */
+static bool arm_smmu_is_runtime_suspended(struct arm_smmu_device *smmu)
+{
+	return smmu->pwr->num_gdscs && pm_runtime_status_suspended(smmu->dev);
+}
+
 static int __maybe_unused arm_smmu_pm_restore_early(struct device *dev)
 {
 	struct arm_smmu_device *smmu = dev_get_drvdata(dev);
@@ -4147,6 +4156,14 @@ static int __maybe_unused arm_smmu_pm_restore_early(struct device *dev)
 		dev_err(dev, "Failed to resume\n");
 		return ret;
 	}
+
+	/*
+	 * The SMMU was powered on to get reprogrammed. A runtime suspended one
+	 * goes back off, or its power vote is never dropped.
+	 */
+	if (arm_smmu_is_runtime_suspended(smmu))
+		arm_smmu_runtime_suspend(dev);
+
 	return 0;
 }
 
@@ -4167,6 +4184,10 @@ static int __maybe_unused arm_smmu_pm_freeze_late(struct device *dev)
 			}
 		}
 	}
+	/* Powered off already */
+	if (arm_smmu_is_runtime_suspended(smmu))
+		return 0;
+
 	ret = arm_smmu_runtime_suspend(dev);
 	if (ret) {
 		dev_err(dev, "Failed to suspend\n");

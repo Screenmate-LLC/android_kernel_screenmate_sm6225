@@ -1676,6 +1676,17 @@ static void qnoc_sync_state(struct device *dev)
 	pr_err("Bengal ICC Sync State done\n");
 }
 
+#ifdef CONFIG_HIBERNATION
+static int qnoc_restore(struct device *dev)
+{
+	return qcom_icc_rpm_restore(dev_get_drvdata(dev));
+}
+
+static const struct dev_pm_ops qnoc_pm_ops = {
+	.restore = qnoc_restore,
+};
+#endif
+
 static struct platform_driver qnoc_driver = {
 	.probe = qnoc_probe,
 	.remove = qnoc_remove,
@@ -1683,6 +1694,9 @@ static struct platform_driver qnoc_driver = {
 		.name = "qnoc-bengal",
 		.of_match_table = qnoc_of_match,
 		.sync_state = qnoc_sync_state,
+#ifdef CONFIG_HIBERNATION
+		.pm = &qnoc_pm_ops,
+#endif
 	},
 };
 

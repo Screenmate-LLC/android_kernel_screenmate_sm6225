@@ -394,11 +394,15 @@ static int get_key_from_ta(void)
 
 static int init_aead(void)
 {
+	int ret;
+
 	if (!tfm) {
 		tfm = crypto_alloc_aead("gcm(aes)", 0, 0);
 		if (IS_ERR(tfm)) {
-			pr_err("Error crypto_alloc_aead: %d\n",	PTR_ERR(tfm));
-			return PTR_ERR(tfm);
+			ret = PTR_ERR(tfm);
+			tfm = NULL;
+			pr_err("Error crypto_alloc_aead: %d\n", ret);
+			return ret;
 		}
 	}
 	return 0;
@@ -453,8 +457,11 @@ void deinit_aes_encrypt(void)
 	}
 
 	memset(key, 0, AES256_KEY_SIZE);
-	memset(params->key_blob, 0, WRAPPED_KEY_SIZE);
-	kfree(params);
+	if (params) {
+		memset(params->key_blob, 0, WRAPPED_KEY_SIZE);
+		kfree(params);
+		params = NULL;
+	}
 }
 
 static int hibernate_pm_notifier(struct notifier_block *nb,
@@ -505,8 +512,10 @@ err_setkey:
 	memset(params->key_blob, 0, WRAPPED_KEY_SIZE);
 	memset(key, 0, AES256_KEY_SIZE);
 	crypto_free_aead(tfm);
+	tfm = NULL;
 err_aead:
 	kfree(params);
+	params = NULL;
 	return NOTIFY_BAD;
 }
 
@@ -540,7 +549,9 @@ err_auth:
 	memset(params->key_blob, 0, WRAPPED_KEY_SIZE);
 	memset(key, 0, AES256_KEY_SIZE);
 	crypto_free_aead(tfm);
+	tfm = NULL;
 	kfree(params);
+	params = NULL;
 }
 
 static int __init qcom_secure_hibernattion_init(void)

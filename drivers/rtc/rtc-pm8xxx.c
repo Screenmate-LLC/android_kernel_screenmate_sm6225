@@ -776,6 +776,7 @@ static int pm8xxx_rtc_suspend(struct device *dev)
 
 static const struct dev_pm_ops pm8xxx_rtc_pm_ops = {
 	.freeze = pm8xxx_rtc_freeze,
+	.thaw = pm8xxx_rtc_restore,
 	.restore = pm8xxx_rtc_restore,
 	.suspend = pm8xxx_rtc_suspend,
 	.resume = pm8xxx_rtc_resume,

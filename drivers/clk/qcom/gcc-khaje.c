@@ -17,6 +17,7 @@
 #include "clk-alpha-pll.h"
 #include "clk-branch.h"
 #include "clk-pll.h"
+#include "clk-pm.h"
 #include "clk-rcg.h"
 #include "clk-regmap.h"
 #include "clk-regmap-divider.h"
@@ -144,7 +145,7 @@ static struct clk_alpha_pll gpll1 = {
 };
 
 /* 1152MHz configuration */
-static const struct alpha_pll_config gpll10_config = {
+static struct alpha_pll_config gpll10_config = {
 	.l = 0x3C,
 	.cal_l = 0x44,
 	.alpha = 0x0,
@@ -161,6 +162,7 @@ static struct clk_alpha_pll gpll10 = {
 	.vco_table = lucid_vco,
 	.num_vco = ARRAY_SIZE(lucid_vco),
 	.regs = clk_alpha_pll_regs[CLK_ALPHA_PLL_TYPE_LUCID],
+	.config = &gpll10_config,
 	.flags = SUPPORTS_FSM_LEGACY_MODE,
 	.clkr = {
 		.enable_reg = 0x79000,
@@ -187,7 +189,7 @@ static struct clk_alpha_pll gpll10 = {
 };
 
 /* 600MHz configuration */
-static const struct alpha_pll_config gpll11_config = {
+static struct alpha_pll_config gpll11_config = {
 	.l = 0x1F,
 	.cal_l = 0x44,
 	.alpha = 0x4000,
@@ -204,6 +206,7 @@ static struct clk_alpha_pll gpll11 = {
 	.vco_table = lucid_vco,
 	.num_vco = ARRAY_SIZE(lucid_vco),
 	.regs = clk_alpha_pll_regs[CLK_ALPHA_PLL_TYPE_LUCID],
+	.config = &gpll11_config,
 	.flags = SUPPORTS_FSM_LEGACY_MODE,
 	.clkr = {
 		.enable_reg = 0x79000,
@@ -409,7 +412,7 @@ static struct clk_alpha_pll gpll7 = {
 };
 
 /* 400MHz configuration */
-static const struct alpha_pll_config gpll8_config = {
+static struct alpha_pll_config gpll8_config = {
 	.l = 0x14,
 	.cal_l = 0x44,
 	.alpha = 0xD555,
@@ -426,6 +429,7 @@ static struct clk_alpha_pll gpll8 = {
 	.vco_table = lucid_vco,
 	.num_vco = ARRAY_SIZE(lucid_vco),
 	.regs = clk_alpha_pll_regs[CLK_ALPHA_PLL_TYPE_LUCID],
+	.config = &gpll8_config,
 	.flags = SUPPORTS_FSM_LEGACY_MODE,
 	.clkr = {
 		.enable_reg = 0x79000,
@@ -475,7 +479,7 @@ static struct clk_alpha_pll_postdiv gpll8_out_even = {
 };
 
 /* 1440MHz configuration */
-static const struct alpha_pll_config gpll9_config = {
+static struct alpha_pll_config gpll9_config = {
 	.l = 0x4B,
 	.alpha = 0x0,
 	.config_ctl_val = 0x08200800,
@@ -489,6 +493,7 @@ static struct clk_alpha_pll gpll9 = {
 	.vco_table = zonda_vco,
 	.num_vco = ARRAY_SIZE(zonda_vco),
 	.regs = clk_alpha_pll_regs[CLK_ALPHA_PLL_TYPE_ZONDA],
+	.config = &gpll9_config,
 	.clkr = {
 		.enable_reg = 0x79000,
 		.enable_mask = BIT(9),
@@ -932,6 +937,7 @@ static struct clk_rcg2 gcc_camss_cci_clk_src = {
 	.hid_width = 5,
 	.parent_map = gcc_parent_map_9,
 	.freq_tbl = ftbl_gcc_camss_cci_clk_src,
+	.enable_safe_config = true,
 	.clkr.hw.init = &(const struct clk_init_data){
 		.name = "gcc_camss_cci_clk_src",
 		.parent_data = gcc_parent_data_9,
@@ -961,6 +967,7 @@ static struct clk_rcg2 gcc_camss_csi0phytimer_clk_src = {
 	.hid_width = 5,
 	.parent_map = gcc_parent_map_4,
 	.freq_tbl = ftbl_gcc_camss_csi0phytimer_clk_src,
+	.enable_safe_config = true,
 	.clkr.hw.init = &(const struct clk_init_data){
 		.name = "gcc_camss_csi0phytimer_clk_src",
 		.parent_data = gcc_parent_data_4,
@@ -983,6 +990,7 @@ static struct clk_rcg2 gcc_camss_csi1phytimer_clk_src = {
 	.hid_width = 5,
 	.parent_map = gcc_parent_map_4,
 	.freq_tbl = ftbl_gcc_camss_csi0phytimer_clk_src,
+	.enable_safe_config = true,
 	.clkr.hw.init = &(const struct clk_init_data){
 		.name = "gcc_camss_csi1phytimer_clk_src",
 		.parent_data = gcc_parent_data_4,
@@ -1005,6 +1013,7 @@ static struct clk_rcg2 gcc_camss_csi2phytimer_clk_src = {
 	.hid_width = 5,
 	.parent_map = gcc_parent_map_4,
 	.freq_tbl = ftbl_gcc_camss_csi0phytimer_clk_src,
+	.enable_safe_config = true,
 	.clkr.hw.init = &(const struct clk_init_data){
 		.name = "gcc_camss_csi2phytimer_clk_src",
 		.parent_data = gcc_parent_data_4,
@@ -1034,6 +1043,7 @@ static struct clk_rcg2 gcc_camss_mclk0_clk_src = {
 	.hid_width = 5,
 	.parent_map = gcc_parent_map_3,
 	.freq_tbl = ftbl_gcc_camss_mclk0_clk_src,
+	.enable_safe_config = true,
 	.clkr.hw.init = &(const struct clk_init_data){
 		.name = "gcc_camss_mclk0_clk_src",
 		.parent_data = gcc_parent_data_3,
@@ -1055,6 +1065,7 @@ static struct clk_rcg2 gcc_camss_mclk1_clk_src = {
 	.hid_width = 5,
 	.parent_map = gcc_parent_map_3,
 	.freq_tbl = ftbl_gcc_camss_mclk0_clk_src,
+	.enable_safe_config = true,
 	.clkr.hw.init = &(const struct clk_init_data){
 		.name = "gcc_camss_mclk1_clk_src",
 		.parent_data = gcc_parent_data_3,
@@ -1076,6 +1087,7 @@ static struct clk_rcg2 gcc_camss_mclk2_clk_src = {
 	.hid_width = 5,
 	.parent_map = gcc_parent_map_3,
 	.freq_tbl = ftbl_gcc_camss_mclk0_clk_src,
+	.enable_safe_config = true,
 	.clkr.hw.init = &(const struct clk_init_data){
 		.name = "gcc_camss_mclk2_clk_src",
 		.parent_data = gcc_parent_data_3,
@@ -1097,6 +1109,7 @@ static struct clk_rcg2 gcc_camss_mclk3_clk_src = {
 	.hid_width = 5,
 	.parent_map = gcc_parent_map_3,
 	.freq_tbl = ftbl_gcc_camss_mclk0_clk_src,
+	.enable_safe_config = true,
 	.clkr.hw.init = &(const struct clk_init_data){
 		.name = "gcc_camss_mclk3_clk_src",
 		.parent_data = gcc_parent_data_3,
@@ -1371,6 +1384,7 @@ static struct clk_rcg2 gcc_camss_tfe_cphy_rx_clk_src = {
 	.hid_width = 5,
 	.parent_map = gcc_parent_map_10,
 	.freq_tbl = ftbl_gcc_camss_tfe_cphy_rx_clk_src,
+	.enable_safe_config = true,
 	.clkr.hw.init = &(const struct clk_init_data){
 		.name = "gcc_camss_tfe_cphy_rx_clk_src",
 		.parent_data = gcc_parent_data_10,
@@ -3847,7 +3861,25 @@ static const struct regmap_config gcc_khaje_regmap_config = {
 	.fast_io = true,
 };
 
-static const struct qcom_cc_desc gcc_khaje_desc = {
+/*
+ * Keep the clocks always-ON
+ * GCC_CAMERA_XO_CLK, GCC_CPUSS_GNOC_CLK,
+ * GCC_DISP_XO_CLK, GCC_GPU_CFG_AHB_CLK,
+ * GCC_CAMERA_AHB_CLK, GCC_DISP_AHB_CLK,
+ * GCC_SYS_NOC_CPUSS_AHB_CLK, GCC_LPASS_SWAY_CLK
+ */
+static struct critical_clk_offset critical_clk_list[] = {
+	{ .offset = 0x17028, .mask = BIT(0) },
+	{ .offset = 0x2b004, .mask = BIT(0) },
+	{ .offset = 0x1702c, .mask = BIT(0) },
+	{ .offset = 0x36004, .mask = BIT(0) },
+	{ .offset = 0x17008, .mask = BIT(0) },
+	{ .offset = 0x1700c, .mask = BIT(0) },
+	{ .offset = 0x2b06c, .mask = BIT(0) },
+	{ .offset = 0x3a00c, .mask = BIT(0) },
+};
+
+static struct qcom_cc_desc gcc_khaje_desc = {
 	.config = &gcc_khaje_regmap_config,
 	.clks = gcc_khaje_clocks,
 	.num_clks = ARRAY_SIZE(gcc_khaje_clocks),
@@ -3855,6 +3887,8 @@ static const struct qcom_cc_desc gcc_khaje_desc = {
 	.num_resets = ARRAY_SIZE(gcc_khaje_resets),
 	.clk_regulators = gcc_khaje_regulators,
 	.num_clk_regulators = ARRAY_SIZE(gcc_khaje_regulators),
+	.critical_clk_en = critical_clk_list,
+	.num_critical_clk = ARRAY_SIZE(critical_clk_list),
 };
 
 static const struct of_device_id gcc_khaje_match_table[] = {
@@ -3903,26 +3937,12 @@ static int gcc_khaje_probe(struct platform_device *pdev)
 	if (IS_ERR(regmap))
 		return PTR_ERR(regmap);
 
-	/*
-	 * Keep the clocks always-ON
-	 * GCC_CAMERA_XO_CLK, GCC_CPUSS_GNOC_CLK,
-	 * GCC_DISP_XO_CLK, GCC_GPU_CFG_AHB_CLK
-	 */
-	regmap_update_bits(regmap, 0x17028, BIT(0), BIT(0));
-	regmap_update_bits(regmap, 0x2b004, BIT(0), BIT(0));
-	regmap_update_bits(regmap, 0x1702c, BIT(0), BIT(0));
-	regmap_update_bits(regmap, 0x36004, BIT(0), BIT(0));
+	ret = register_qcom_clks_pm(pdev, false, &gcc_khaje_desc);
+	if (ret)
+		dev_err(&pdev->dev, "Failed to register GCC clocks pm ops\n");
 
-	/*
-	 * Keep the clocks always-ON
-	 * GCC_CAMERA_AHB_CLK, GCC_DISP_AHB_CLK
-	 * GCC_SYS_NOC_CPUSS_AHB_CLK, GCC_LPASS_SWAY_CLK
-	 */
-
-	regmap_update_bits(regmap, 0x17008, BIT(0), BIT(0));
-	regmap_update_bits(regmap, 0x1700c, BIT(0), BIT(0));
-	regmap_update_bits(regmap, 0x2b06c, BIT(0), BIT(0));
-	regmap_update_bits(regmap, 0x3a00c, BIT(0), BIT(0));
+	/* Enabling always ON clocks */
+	clk_restore_critical_clocks(&pdev->dev);
 
 	clk_lucid_pll_configure(&gpll10, regmap, &gpll10_config);
 	clk_lucid_pll_configure(&gpll11, regmap, &gpll11_config);

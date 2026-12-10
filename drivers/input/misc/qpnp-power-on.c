@@ -2575,6 +2575,7 @@ static int qpnp_pon_resume(struct device *dev)
 
 static const struct dev_pm_ops qpnp_pon_pm_ops = {
 	.freeze = qpnp_pon_freeze,
+	.thaw = qpnp_pon_restore,
 	.restore = qpnp_pon_restore,
 	.suspend = qpnp_pon_suspend,
 	.resume = qpnp_pon_resume,

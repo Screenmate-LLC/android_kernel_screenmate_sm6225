@@ -79,10 +79,16 @@ struct bridge_list {
 	struct mutex lock;
 };
 
+#define SHM_BRIDGE_CREATE_ARGS	4
+
 struct bridge_list_entry {
 	struct list_head list;
 	phys_addr_t paddr;
+	/* What the owner of the bridge got and deregisters with */
 	uint64_t handle;
+	/* TZ forgets the bridges over hibernation and may name them anew */
+	uint64_t tz_handle;
+	uint64_t create_args[SHM_BRIDGE_CREATE_ARGS];
 	int32_t ref_count;
 };
 
@@ -143,16 +149,26 @@ bool qtee_shmbridge_is_enabled(void)
 EXPORT_SYMBOL(qtee_shmbridge_is_enabled);
 
 static int32_t qtee_shmbridge_list_add_locked(phys_addr_t paddr,
-						uint64_t handle)
+						uint64_t handle,
+						const uint64_t *create_args)
 {
 	struct bridge_list_entry *entry;
+
+	list_for_each_entry(entry, &bridge_list_head.head, list)
+		if (entry->handle == handle) {
+			pr_err("%s: handle %lld is taken by bridge %llx\n",
+				__func__, handle, (uint64_t)entry->paddr);
+			return -EEXIST;
+		}
 
 	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
 	if (!entry)
 		return -ENOMEM;
 	entry->handle = handle;
+	entry->tz_handle = handle;
 	entry->paddr = paddr;
 	entry->ref_count = 0;
+	memcpy(entry->create_args, create_args, sizeof(entry->create_args));
 
 	list_add_tail(&entry->list, &bridge_list_head.head);
 	return 0;
@@ -195,7 +211,7 @@ static int32_t qtee_shmbridge_list_dec_refcount_locked(uint64_t handle)
 
 				if (entry->ref_count == 0) {
 				// All valid reference are freed, it's time to delete the bridge
-					ret = qcom_scm_delete_shm_bridge(handle);
+					ret = qcom_scm_delete_shm_bridge(entry->tz_handle);
 					if (ret) {
 						pr_err(" %s: Failed to del bridge %lld, ret = %d\n"
 							, __func__, handle, ret);
@@ -290,6 +306,7 @@ int32_t qtee_shmbridge_register(
 	uint64_t size_and_flags = 0;
 	uint64_t ns_perms = 0;
 	uint64_t ns_vmids = 0;
+	uint64_t create_args[SHM_BRIDGE_CREATE_ARGS];
 	int i = 0;
 
 	if (!qtee_shmbridge_enabled)
@@ -348,7 +365,15 @@ int32_t qtee_shmbridge_register(
 		}
 	}
 
-	ret = qtee_shmbridge_list_add_locked(paddr, *handle);
+	create_args[0] = pfn_and_ns_perm_flags;
+	create_args[1] = ipfn_and_s_perm_flags;
+	create_args[2] = size_and_flags;
+	create_args[3] = ns_vmids;
+	ret = qtee_shmbridge_list_add_locked(paddr, *handle, create_args);
+	if (ret) {
+		qcom_scm_delete_shm_bridge(*handle);
+		goto exit;
+	}
 bridge_exist:
 	ret = qtee_shmbridge_list_inc_refcount_locked(paddr, handle);
 exit:
@@ -585,6 +610,51 @@ static int qtee_shmbridge_remove(struct platform_device *pdev)
 	return 0;
 }
 
+#ifdef CONFIG_HIBERNATION
+/* The image is restored after a reset: TZ has none of the bridges anymore */
+static int qtee_shmbridge_restore(struct device *dev)
+{
+	struct bridge_list_entry *entry;
+	int ret, err = 0;
+	unsigned int restored = 0, total = 0;
+
+	if (!qtee_shmbridge_enabled)
+		return 0;
+
+	ret = qcom_scm_enable_shm_bridge();
+	if (ret) {
+		dev_err(dev, "Failed to enable shmbridge, ret = %d\n", ret);
+		return -EIO;
+	}
+
+	mutex_lock(&bridge_list_head.lock);
+	list_for_each_entry(entry, &bridge_list_head.head, list) {
+		total++;
+		ret = qcom_scm_create_shm_bridge(entry->create_args[0],
+				entry->create_args[1], entry->create_args[2],
+				entry->create_args[3], &entry->tz_handle);
+		if (ret) {
+			dev_err(dev, "Failed to restore bridge %llx, ret = %d\n",
+				(uint64_t)entry->paddr, ret);
+			err = -EIO;
+		} else {
+			restored++;
+		}
+	}
+	mutex_unlock(&bridge_list_head.lock);
+	dev_info(dev, "restored %u of %u bridges\n", restored, total);
+
+	return err;
+}
+
+static const struct dev_pm_ops qtee_shmbridge_pm_ops = {
+	.restore_noirq = qtee_shmbridge_restore,
+};
+#define QTEE_SHMBRIDGE_PM_OPS	(&qtee_shmbridge_pm_ops)
+#else
+#define QTEE_SHMBRIDGE_PM_OPS	NULL
+#endif
+
 static const struct of_device_id qtee_shmbridge_of_match[] = {
 	{ .compatible = "qcom,tee-shared-memory-bridge"},
 	{}
@@ -597,6 +667,7 @@ static struct platform_driver qtee_shmbridge_driver = {
 	.driver = {
 		.name = "shared_memory_bridge",
 		.of_match_table = qtee_shmbridge_of_match,
+		.pm = QTEE_SHMBRIDGE_PM_OPS,
 	},
 };
 

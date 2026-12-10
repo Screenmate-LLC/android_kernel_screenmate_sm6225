@@ -2086,6 +2086,69 @@ fail_free_vreg:
 	return rc;
 }
 
+#ifdef CONFIG_HIBERNATION
+/*
+ * RPM cold boots on hibernation exit and loses every vote, while both the
+ * aggregation here and the RPM request handles drop unchanged values.
+ * Start from fresh handles and resend everything that was ever sent.
+ */
+static int rpm_vreg_resource_restore_noirq(struct device *dev)
+{
+	struct rpm_vreg *rpm_vreg = dev_get_drvdata(dev);
+	u32 resource_type = rpm_vreg_string_to_int(rpm_vreg->resource_name);
+	struct msm_rpm_request *handle_active, *handle_sleep;
+	struct rpm_regulator *reg;
+	int rc = 0;
+
+	handle_active = msm_rpm_create_request(RPM_SET_ACTIVE, resource_type,
+			rpm_vreg->resource_id, RPM_REGULATOR_PARAM_MAX);
+	if (IS_ERR_OR_NULL(handle_active)) {
+		rc = handle_active ? PTR_ERR(handle_active) : -ENOMEM;
+		goto fail;
+	}
+
+	handle_sleep = msm_rpm_create_request(RPM_SET_SLEEP, resource_type,
+			rpm_vreg->resource_id, RPM_REGULATOR_PARAM_MAX);
+	if (IS_ERR_OR_NULL(handle_sleep)) {
+		rc = handle_sleep ? PTR_ERR(handle_sleep) : -ENOMEM;
+		msm_rpm_free_request(handle_active);
+		goto fail;
+	}
+
+	rpm_vreg_lock(rpm_vreg);
+
+	swap(rpm_vreg->handle_active, handle_active);
+	swap(rpm_vreg->handle_sleep, handle_sleep);
+
+	rpm_vreg->aggr_req_active.modified |= rpm_vreg->aggr_req_active.valid;
+	rpm_vreg->aggr_req_active.valid = 0;
+	rpm_vreg->aggr_req_sleep.modified |= rpm_vreg->aggr_req_sleep.valid;
+	rpm_vreg->aggr_req_sleep.valid = 0;
+
+	reg = list_first_entry_or_null(&rpm_vreg->reg_list,
+				       struct rpm_regulator, list);
+	if (reg)
+		rc = rpm_vreg_aggregate_requests(reg);
+
+	rpm_vreg_unlock(rpm_vreg);
+
+	msm_rpm_free_request(handle_active);
+	msm_rpm_free_request(handle_sleep);
+
+	if (!rc)
+		return 0;
+fail:
+	dev_err(dev, "failed to resend %s %u votes, rc=%d\n",
+		rpm_vreg->resource_name, rpm_vreg->resource_id, rc);
+
+	return rc;
+}
+
+static const struct dev_pm_ops rpm_vreg_resource_pm_ops = {
+	.restore_noirq = rpm_vreg_resource_restore_noirq,
+};
+#endif
+
 static const struct of_device_id rpm_vreg_match_table_device[] = {
 	{ .compatible = "qcom,rpm-smd-regulator", },
 	{}
@@ -2112,6 +2175,9 @@ static struct platform_driver rpm_vreg_resource_driver = {
 		.name = "qcom,rpm-smd-regulator-resource",
 		.of_match_table = rpm_vreg_match_table_resource,
 		.sync_state = regulator_proxy_consumer_sync_state,
+#ifdef CONFIG_HIBERNATION
+		.pm = &rpm_vreg_resource_pm_ops,
+#endif
 	},
 };
 

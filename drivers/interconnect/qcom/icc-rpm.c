@@ -9,6 +9,7 @@
 #include <linux/clk.h>
 #include <linux/interconnect-provider.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <dt-bindings/interconnect/qcom,icc.h>
 
 #include "icc-rpm.h"
@@ -26,6 +27,39 @@ static int qcom_icc_rpm_smd_send_msg(int ctx, int rsc_type, int rpm_id, u64 val)
 	ret = msm_rpm_send_message(ctx, rsc_type, rpm_id, &rpm_kvp, 1);
 
 	return ret;
+}
+
+/* Serializes bandwidth requests against qcom_icc_rpm_restore() */
+static DEFINE_MUTEX(qcom_icc_rpm_send_lock);
+
+static int qcom_icc_rpm_send_bw(struct qcom_icc_node *qn, int ctx, u64 bw)
+{
+	int rpm_ctx = (ctx == RPM_SLEEP_CXT) ? RPM_SLEEP_SET : RPM_ACTIVE_SET;
+	int ret;
+
+	bw = icc_units_to_bps(bw);
+
+	if (qn->mas_rpm_id != -1) {
+		ret = qcom_icc_rpm_smd_send_msg(rpm_ctx, RPM_BUS_MASTER_REQ,
+						qn->mas_rpm_id, bw);
+		if (ret) {
+			pr_err("qcom_icc_rpm_smd_send_msg mas %d error %d\n",
+				qn->mas_rpm_id, ret);
+			return ret;
+		}
+	}
+
+	if (qn->slv_rpm_id != -1) {
+		ret = qcom_icc_rpm_smd_send_msg(rpm_ctx, RPM_BUS_SLAVE_REQ,
+						qn->slv_rpm_id, bw);
+		if (ret) {
+			pr_err("qcom_icc_rpm_smd_send_msg slv %d error %d\n",
+				qn->slv_rpm_id, ret);
+			return ret;
+		}
+	}
+
+	return 0;
 }
 
 /**
@@ -112,8 +146,7 @@ int qcom_icc_rpm_set(struct icc_node *src, struct icc_node *dst)
 	struct qcom_icc_node *qn;
 	struct icc_node *n, *node;
 	struct icc_provider *provider;
-	int ret, i;
-	int rpm_ctx;
+	int ret = 0, i;
 	u64 clk_rate, sum_avg, max_peak;
 	u64 bus_clk_rate[RPM_NUM_CXT] = {0, 0};
 
@@ -178,6 +211,7 @@ int qcom_icc_rpm_set(struct icc_node *src, struct icc_node *dst)
 		}
 	}
 
+	mutex_lock(&qcom_icc_rpm_send_lock);
 	list_for_each_entry(n, &provider->nodes, node_list) {
 		qn = n->data;
 		if (!qn->dirty)
@@ -189,44 +223,20 @@ int qcom_icc_rpm_set(struct icc_node *src, struct icc_node *dst)
 
 		/* send bandwidth request message to the RPM processor */
 		for (i = 0; i < RPM_NUM_CXT; i++) {
-			if (qn->last_sum_avg[i] != qn->sum_avg[i]) {
-				rpm_ctx = (i == RPM_SLEEP_CXT) ?
-					RPM_SLEEP_SET : RPM_ACTIVE_SET;
+			if (qn->last_sum_avg[i] == qn->sum_avg[i])
+				continue;
 
-				sum_avg = icc_units_to_bps(qn->sum_avg[i]);
+			ret = qcom_icc_rpm_send_bw(qn, i, qn->sum_avg[i]);
+			if (ret)
+				goto unlock;
 
-				if (qn->mas_rpm_id != -1) {
-					ret = qcom_icc_rpm_smd_send_msg(
-						rpm_ctx,
-						RPM_BUS_MASTER_REQ,
-						qn->mas_rpm_id,
-						sum_avg);
-
-					if (ret) {
-						pr_err("qcom_icc_rpm_smd_send_msg mas %d error %d\n",
-							qn->mas_rpm_id, ret);
-						return ret;
-					}
-				}
-
-				if (qn->slv_rpm_id != -1) {
-					ret = qcom_icc_rpm_smd_send_msg(
-						rpm_ctx,
-						RPM_BUS_SLAVE_REQ,
-						qn->slv_rpm_id,
-						sum_avg);
-
-					if (ret) {
-						pr_err("qcom_icc_rpm_smd_send_msg slv %s error %d\n",
-							qn->slv_rpm_id, ret);
-						return ret;
-					}
-				}
-
-				qn->last_sum_avg[i] = qn->sum_avg[i];
-			}
+			qn->last_sum_avg[i] = qn->sum_avg[i];
 		}
 	}
+unlock:
+	mutex_unlock(&qcom_icc_rpm_send_lock);
+	if (ret)
+		return ret;
 
 	qn = node->data;
 	/* Defer setting QoS until the first non-zero bandwidth request. */
@@ -247,5 +257,58 @@ int qcom_icc_rpm_set(struct icc_node *src, struct icc_node *dst)
 	return 0;
 }
 EXPORT_SYMBOL(qcom_icc_rpm_set);
+
+/**
+ * qcom_icc_rpm_restore - redo the provider setup lost over hibernation
+ * @qp: provider to restore
+ *
+ * RPM cold boots on hibernation exit and holds no bandwidth requests, and
+ * the NoCs are back to their reset QoS settings.
+ *
+ * Return: 0 on success, or an error code otherwise
+ */
+int qcom_icc_rpm_restore(struct qcom_icc_provider *qp)
+{
+	struct qcom_icc_node *qn;
+	struct icc_node *n;
+	int ret = 0, i;
+
+	mutex_lock(&qcom_icc_rpm_send_lock);
+	list_for_each_entry(n, &qp->provider.nodes, node_list) {
+		qn = n->data;
+
+		for (i = 0; i < RPM_NUM_CXT; i++) {
+			if (!qn->last_sum_avg[i])
+				continue;
+
+			ret = qcom_icc_rpm_send_bw(qn, i, qn->last_sum_avg[i]);
+			if (ret)
+				break;
+		}
+
+		if (ret)
+			break;
+	}
+	mutex_unlock(&qcom_icc_rpm_send_lock);
+	if (ret)
+		return ret;
+
+	ret = clk_bulk_prepare_enable(qp->num_qos_clks, qp->qos_clks);
+	if (ret) {
+		pr_err("%s: QoS clock enable failed: %d\n", __func__, ret);
+		return ret;
+	}
+
+	list_for_each_entry(n, &qp->provider.nodes, node_list) {
+		qn = n->data;
+		if (qn->qosbox && qn->qosbox->initialized)
+			qn->noc_ops->set_qos(qn);
+	}
+
+	clk_bulk_disable_unprepare(qp->num_qos_clks, qp->qos_clks);
+
+	return 0;
+}
+EXPORT_SYMBOL(qcom_icc_rpm_restore);
 
 MODULE_LICENSE("GPL v2");

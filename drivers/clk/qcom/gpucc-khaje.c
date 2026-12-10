@@ -17,6 +17,7 @@
 #include "clk-alpha-pll.h"
 #include "clk-branch.h"
 #include "clk-pll.h"
+#include "clk-pm.h"
 #include "clk-rcg.h"
 #include "clk-regmap.h"
 #include "clk-regmap-divider.h"
@@ -58,7 +59,7 @@ static const struct pll_vco zonda_vco[] = {
 };
 
 /* 640MHz configuration */
-static const struct alpha_pll_config gpu_cc_pll0_config = {
+static struct alpha_pll_config gpu_cc_pll0_config = {
 	.l = 0x21,
 	.alpha = 0x5555,
 	.config_ctl_val = 0x08200800,
@@ -73,6 +74,7 @@ static struct clk_alpha_pll gpu_cc_pll0 = {
 	.num_vco = ARRAY_SIZE(zonda_vco),
 	.flags = SUPPORTS_DYNAMIC_UPDATE,
 	.regs = clk_alpha_pll_regs[CLK_ALPHA_PLL_TYPE_ZONDA],
+	.config = &gpu_cc_pll0_config,
 	.clkr = {
 		.hw.init = &(const struct clk_init_data){
 			.name = "gpu_cc_pll0",
@@ -117,7 +119,7 @@ static struct clk_alpha_pll_postdiv gpu_cc_pll0_out_main = {
 	},
 };
 
-static const struct alpha_pll_config gpu_cc_pll1_config = {
+static struct alpha_pll_config gpu_cc_pll1_config = {
 	.l = 0x23,
 	.cal_l = 0x44,
 	.alpha = 0xF000,
@@ -135,6 +137,7 @@ static struct clk_alpha_pll gpu_cc_pll1 = {
 	.num_vco = ARRAY_SIZE(lucid_vco),
 	.flags = SUPPORTS_DYNAMIC_UPDATE,
 	.regs = clk_alpha_pll_regs[CLK_ALPHA_PLL_TYPE_LUCID],
+	.config = &gpu_cc_pll1_config,
 	.clkr = {
 		.hw.init = &(const struct clk_init_data){
 			.name = "gpu_cc_pll1",
@@ -439,7 +442,12 @@ static const struct regmap_config gpu_cc_khaje_regmap_config = {
 	.fast_io = true,
 };
 
-static const struct qcom_cc_desc gpu_cc_khaje_desc = {
+/* Always ON clocks GPU_CC_GX_CXO_CLK */
+static struct critical_clk_offset critical_clk_list[] = {
+	{ .offset = 0x1060, .mask = BIT(0) },
+};
+
+static struct qcom_cc_desc gpu_cc_khaje_desc = {
 	.config = &gpu_cc_khaje_regmap_config,
 	.clks = gpu_cc_khaje_clocks,
 	.num_clks = ARRAY_SIZE(gpu_cc_khaje_clocks),
@@ -447,6 +455,8 @@ static const struct qcom_cc_desc gpu_cc_khaje_desc = {
 	.num_resets = ARRAY_SIZE(gpu_cc_khaje_resets),
 	.clk_regulators = gpu_cc_khaje_regulators,
 	.num_clk_regulators = ARRAY_SIZE(gpu_cc_khaje_regulators),
+	.critical_clk_en = critical_clk_list,
+	.num_critical_clk = ARRAY_SIZE(critical_clk_list),
 };
 
 static const struct of_device_id gpu_cc_khaje_match_table[] = {
@@ -465,11 +475,12 @@ static int gpu_cc_khaje_probe(struct platform_device *pdev)
 	if (IS_ERR(regmap))
 		return PTR_ERR(regmap);
 
-	/*
-	 * Keep the clock always-ON
-	 * GPU_CC_GX_CXO_CLK
-	 */
-	regmap_update_bits(regmap, 0x1060, BIT(0), BIT(0));
+	ret = register_qcom_clks_pm(pdev, false, &gpu_cc_khaje_desc);
+	if (ret)
+		dev_err(&pdev->dev, "Failed to register GPU CC clocks pm ops\n");
+
+	/* Enabling always ON clocks */
+	clk_restore_critical_clocks(&pdev->dev);
 
 	clk_zonda_pll_configure(&gpu_cc_pll0, regmap, &gpu_cc_pll0_config);
 	clk_lucid_pll_configure(&gpu_cc_pll1, regmap, &gpu_cc_pll1_config);

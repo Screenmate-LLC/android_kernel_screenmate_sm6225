@@ -9552,6 +9552,13 @@ int ufshcd_system_restore(struct device *dev)
 	struct ufs_hba *hba = dev_get_drvdata(dev);
 	int ret;
 
+	/*
+	 * The bootloader has set the host and the link up its own way since
+	 * the image was taken: start over instead of leaving a hibern8 state
+	 * the link is not in.
+	 */
+	ufshcd_set_link_off(hba);
+
 	ret = ufshcd_system_resume(dev);
 	if (ret)
 		return ret;

@@ -1498,8 +1498,42 @@ static int clk_smd_rpm_pm_resume(struct device *dev)
 	return 0;
 }
 
+/*
+ * RPM cold boots on hibernation exit and loses every vote, while the
+ * cached last votes would suppress resending them.
+ */
+static void clk_smd_rpm_resend_votes(struct device *dev)
+{
+	const struct rpm_smd_clk_desc *desc = of_device_get_match_data(dev);
+	struct clk_smd_rpm *r;
+	int i;
+
+	mutex_lock(&rpm_smd_clk_lock);
+	for (i = 0; i < desc->num_clks; i++) {
+		if (!desc->clks[i])
+			continue;
+
+		r = to_clk_smd_rpm(desc->clks[i]);
+		*r->last_active_set_vote = ULONG_MAX;
+		*r->last_sleep_set_vote = ULONG_MAX;
+	}
+	mutex_unlock(&rpm_smd_clk_lock);
+
+	for (i = 0; i < desc->num_clks; i++) {
+		if (!desc->clks[i])
+			continue;
+
+		r = to_clk_smd_rpm(desc->clks[i]);
+		if (r->enabled && clk_smd_rpm_prepare(&r->hw))
+			dev_err(dev, "failed to resend %s vote\n",
+				clk_hw_get_name(&r->hw));
+	}
+}
+
 static int clk_smd_rpm_pm_restore(struct device *dev)
 {
+	clk_smd_rpm_resend_votes(dev);
+
 	return clk_smd_rpm_resume();
 }
 

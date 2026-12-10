@@ -17,6 +17,7 @@
 #include "clk-alpha-pll.h"
 #include "clk-branch.h"
 #include "clk-pll.h"
+#include "clk-pm.h"
 #include "clk-rcg.h"
 #include "clk-regmap.h"
 #include "clk-regmap-divider.h"
@@ -45,7 +46,7 @@ static const struct pll_vco lucid_vco[] = {
 };
 
 /* 615MHz configuration */
-static const struct alpha_pll_config disp_cc_pll0_config = {
+static struct alpha_pll_config disp_cc_pll0_config = {
 	.l = 0x20,
 	.cal_l = 0x44,
 	.alpha = 0x800,
@@ -62,6 +63,7 @@ static struct clk_alpha_pll disp_cc_pll0 = {
 	.vco_table = lucid_vco,
 	.num_vco = ARRAY_SIZE(lucid_vco),
 	.regs = clk_alpha_pll_regs[CLK_ALPHA_PLL_TYPE_LUCID],
+	.config = &disp_cc_pll0_config,
 	.clkr = {
 		.hw.init = &(const struct clk_init_data){
 			.name = "disp_cc_pll0",
@@ -596,7 +598,13 @@ static const struct regmap_config disp_cc_khaje_regmap_config = {
 	.fast_io = true,
 };
 
-static const struct qcom_cc_desc disp_cc_khaje_desc = {
+/* Always ON clocks DISP_CC_SLEEP_CLK, DISP_CC_XO_CLK */
+static struct critical_clk_offset critical_clk_list[] = {
+	{ .offset = 0x5004, .mask = BIT(0) },
+	{ .offset = 0x5008, .mask = BIT(0) },
+};
+
+static struct qcom_cc_desc disp_cc_khaje_desc = {
 	.config = &disp_cc_khaje_regmap_config,
 	.clks = disp_cc_khaje_clocks,
 	.num_clks = ARRAY_SIZE(disp_cc_khaje_clocks),
@@ -604,6 +612,8 @@ static const struct qcom_cc_desc disp_cc_khaje_desc = {
 	.num_resets = ARRAY_SIZE(disp_cc_khaje_resets),
 	.clk_regulators = disp_cc_khaje_regulators,
 	.num_clk_regulators = ARRAY_SIZE(disp_cc_khaje_regulators),
+	.critical_clk_en = critical_clk_list,
+	.num_critical_clk = ARRAY_SIZE(critical_clk_list),
 };
 
 static const struct of_device_id disp_cc_khaje_match_table[] = {
@@ -632,12 +642,12 @@ static int disp_cc_khaje_probe(struct platform_device *pdev)
 
 	clk_lucid_pll_configure(&disp_cc_pll0, regmap, &disp_cc_pll0_config);
 
-	/*
-	 * Keep the clock always-ON
-	 * DISP_CC_SLEEP_CLK, DISP_CC_XO_CLK
-	 */
-	regmap_update_bits(regmap, 0x5004, BIT(0), BIT(0));
-	regmap_update_bits(regmap, 0x5008, BIT(0), BIT(0));
+	ret = register_qcom_clks_pm(pdev, false, &disp_cc_khaje_desc);
+	if (ret)
+		dev_err(&pdev->dev, "Failed to register DISP CC clocks pm ops\n");
+
+	/* Enabling always ON clocks */
+	clk_restore_critical_clocks(&pdev->dev);
 
 	ret = qcom_cc_really_probe(pdev, &disp_cc_khaje_desc, regmap);
 	if (ret) {

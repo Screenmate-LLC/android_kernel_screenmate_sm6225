@@ -74,7 +74,7 @@ struct mpm_pin {
 static int num_mpm_irqs = 64;
 static struct msm_mpm_device_data msm_mpm_dev_data;
 static unsigned int *mpm_to_irq;
-#ifdef CONFIG_DEEPSLEEP
+#if defined(CONFIG_DEEPSLEEP) || defined(CONFIG_HIBERNATION)
 static unsigned int mpm_enabled[MAX_REG_WIDTH];
 static unsigned int mpm_type_raising_edge[MAX_REG_WIDTH];
 static unsigned int mpm_type_falling_edge[MAX_REG_WIDTH];
@@ -525,7 +525,7 @@ static irqreturn_t msm_mpm_irq(int irq, void *dev_id)
 	return IRQ_HANDLED;
 }
 
-#ifdef CONFIG_DEEPSLEEP
+#if defined(CONFIG_DEEPSLEEP) || defined(CONFIG_HIBERNATION)
 static int mpm_suspend(void)
 {
 	int i;
@@ -635,7 +635,7 @@ static int msm_mpm_init(struct device_node *node)
 		goto ipc_irq_err;
 	}
 
-#ifdef CONFIG_DEEPSLEEP
+#if defined(CONFIG_DEEPSLEEP) || defined(CONFIG_HIBERNATION)
 	register_syscore_ops(&mpm_syscore_ops);
 #endif
 

@@ -79,7 +79,7 @@ do {									\
 
 static int should_wake;
 
-#if IS_ENABLED(CONFIG_DEEPSLEEP) && IS_ENABLED(CONFIG_RPMSG_QCOM_GLINK_RPM)
+#if GLINK_RPM_QUICKBOOT
 static int quickboot;
 atomic_t qb_comp;
 wait_queue_head_t quickboot_complete;
@@ -1716,7 +1716,7 @@ static struct rpmsg_endpoint *qcom_glink_create_ept(struct rpmsg_device *rpdev,
 	struct rpmsg_endpoint *ept;
 	const char *name = chinfo.name;
 	int rcid;
-#if IS_ENABLED(CONFIG_DEEPSLEEP) && IS_ENABLED(CONFIG_RPMSG_QCOM_GLINK_RPM)
+#if GLINK_RPM_QUICKBOOT
 	struct glink_channel *local_channel;
 	int lcid, rcid_exist = 0, lcid_exist = 0;
 #endif
@@ -1726,14 +1726,14 @@ static struct rpmsg_endpoint *qcom_glink_create_ept(struct rpmsg_device *rpdev,
 	spin_lock_irqsave(&glink->idr_lock, flags);
 	idr_for_each_entry(&glink->rcids, channel, rcid) {
 		if (!strcmp(channel->name, name)) {
-#if IS_ENABLED(CONFIG_DEEPSLEEP) && IS_ENABLED(CONFIG_RPMSG_QCOM_GLINK_RPM)
+#if GLINK_RPM_QUICKBOOT
 			rcid_exist = 1;
 #endif
 			break;
 		}
 	}
 
-#if IS_ENABLED(CONFIG_DEEPSLEEP) && IS_ENABLED(CONFIG_RPMSG_QCOM_GLINK_RPM)
+#if GLINK_RPM_QUICKBOOT
 	idr_for_each_entry(&glink->lcids, local_channel, lcid) {
 		if (!strcmp(local_channel->name, name)) {
 			lcid_exist = 1;
@@ -1743,8 +1743,9 @@ static struct rpmsg_endpoint *qcom_glink_create_ept(struct rpmsg_device *rpdev,
 #endif
 	spin_unlock_irqrestore(&glink->idr_lock, flags);
 
-#if IS_ENABLED(CONFIG_DEEPSLEEP) && IS_ENABLED(CONFIG_RPMSG_QCOM_GLINK_RPM)
-	if (rcid_exist && lcid_exist)
+#if GLINK_RPM_QUICKBOOT
+	/* Only the intentless RPM edge goes through quickboot */
+	if (glink->intentless && rcid_exist && lcid_exist)
 		return &channel->ept;
 #endif
 
@@ -2194,8 +2195,7 @@ static int qcom_glink_rx_open(struct qcom_glink *glink, unsigned int rcid,
 		if (ret)
 			goto rcid_remove;
 
-#if IS_ENABLED(CONFIG_DEEPSLEEP) && IS_ENABLED(CONFIG_RPMSG_QCOM_GLINK_RPM) \
-	   && IS_ENABLED(CONFIG_MSM_RPM_SMD)
+#if GLINK_RPM_QUICKBOOT && IS_ENABLED(CONFIG_MSM_RPM_SMD)
 		ret = !strcmp(glink->name, "rpm-glink") &&
 				!strcmp(channel->name, "rpm_requests");
 		if (quickboot && ret) {
@@ -2449,7 +2449,7 @@ static void qcom_glink_set_affinity(struct qcom_glink *glink, u32 *arr,
 		dev_err(glink->dev, "failed to set task affinity\n");
 }
 
-#if IS_ENABLED(CONFIG_DEEPSLEEP) && IS_ENABLED(CONFIG_RPMSG_QCOM_GLINK_RPM)
+#if GLINK_RPM_QUICKBOOT
 void glink_rpm_ready_wait(void)
 {
 	int ret = 0;
@@ -2461,6 +2461,13 @@ void glink_rpm_ready_wait(void)
 	}
 }
 EXPORT_SYMBOL(glink_rpm_ready_wait);
+
+/* Arm quickboot for the next "rpm_requests" open from RPM */
+void glink_rpm_quickboot_prepare(void)
+{
+	quickboot = 1;
+}
+EXPORT_SYMBOL(glink_rpm_quickboot_prepare);
 #endif
 
 struct qcom_glink *qcom_glink_native_probe(struct device *dev,
@@ -2506,7 +2513,7 @@ struct qcom_glink *qcom_glink_native_probe(struct device *dev,
 	if (ret < 0)
 		glink->name = dev->of_node->name;
 
-#if IS_ENABLED(CONFIG_DEEPSLEEP) && IS_ENABLED(CONFIG_RPMSG_QCOM_GLINK_RPM)
+#if GLINK_RPM_QUICKBOOT
 	if (!strcmp(glink->name, "rpm-glink")) {
 		atomic_set(&qb_comp, 0);
 		init_waitqueue_head(&quickboot_complete);
@@ -2657,7 +2664,7 @@ EXPORT_SYMBOL_GPL(qcom_glink_native_unregister);
 static int qcom_glink_suspend_no_irq(struct device *dev)
 {
 	should_wake = true;
-#if IS_ENABLED(CONFIG_DEEPSLEEP) && IS_ENABLED(CONFIG_RPMSG_QCOM_GLINK_RPM)
+#if GLINK_RPM_QUICKBOOT
 	if (pm_suspend_via_firmware()) {
 		quickboot = 1;
 	}

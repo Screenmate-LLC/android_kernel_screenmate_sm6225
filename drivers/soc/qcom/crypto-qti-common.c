@@ -415,16 +415,20 @@ int crypto_qti_keyslot_program(const struct ice_mmio_data *mmio_data,
 			       u8 data_unit_mask, int capid, int storage_type)
 {
 	int err = 0;
+	int invalidate_err;
 
 	err = crypto_qti_program_key(mmio_data, key, slot,
 				data_unit_mask, capid, storage_type);
 	if (err) {
 		pr_err("%s: program key failed with error %d\n", __func__, err);
-		err = crypto_qti_invalidate_key(mmio_data, slot, storage_type);
-		if (err) {
-			pr_err("%s: invalidate key failed with error %d\n", __func__, err);
-			return err;
-		}
+		invalidate_err = crypto_qti_invalidate_key(mmio_data, slot,
+							   storage_type);
+		if (invalidate_err)
+			pr_err("%s: invalidate key failed with error %d\n",
+			       __func__, invalidate_err);
+		/* TZ error codes are not errnos: the caller needs a failure */
+		if (err > 0)
+			err = -EIO;
 	}
 
 	return err;

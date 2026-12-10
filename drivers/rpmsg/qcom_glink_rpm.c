@@ -411,8 +411,45 @@ int glink_rpm_resume_noirq(struct device *dev)
 	return 0;
 }
 
+#ifdef CONFIG_HIBERNATION
+/*
+ * RPM is cold booted on hibernation exit, while the restored image still
+ * holds the pre-hibernation edge state. Redo the handshake from scratch.
+ */
+static int glink_rpm_restore_noirq(struct device *dev)
+{
+	struct qcom_glink *glink;
+	int ret;
+
+	glink_rpm_quickboot_prepare();
+	glink_rpm_unregister(dev);
+	dev_set_drvdata(dev, NULL);
+
+	glink = glink_rpm_register(dev, dev->of_node);
+	if (IS_ERR(glink)) {
+		dev_err(dev, "failed to re-register edge: %ld\n",
+			PTR_ERR(glink));
+		return PTR_ERR(glink);
+	}
+	dev_set_drvdata(dev, glink);
+
+	ret = qcom_glink_native_start(glink);
+	if (ret) {
+		dev_err(dev, "failed to restart edge: %d\n", ret);
+		return ret;
+	}
+
+	glink_rpm_ready_wait();
+
+	return 0;
+}
+#endif
+
 const struct dev_pm_ops glink_rpm_pm_ops = {
 	.resume_noirq = glink_rpm_resume_noirq,
+#ifdef CONFIG_HIBERNATION
+	.restore_noirq = glink_rpm_restore_noirq,
+#endif
 };
 
 static const struct of_device_id glink_rpm_of_match[] = {

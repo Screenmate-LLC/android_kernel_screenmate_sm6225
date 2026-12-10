@@ -14,6 +14,8 @@
 #include "clk-debug.h"
 
 static LIST_HEAD(clk_regmap_list);
+/* Clocks made critical by DT: enabled once and never registered */
+static LIST_HEAD(clk_regmap_critical_list);
 static DEFINE_SPINLOCK(clk_regmap_lock);
 
 /**
@@ -294,8 +296,12 @@ int devm_clk_register_regmap(struct device *dev, struct clk_regmap *rclk)
 		if (ops && ops->enable)
 			ops->enable(&rclk->hw);
 
-		if (rclk->flags & QCOM_CLK_IS_CRITICAL)
+		if (rclk->flags & QCOM_CLK_IS_CRITICAL) {
+			spin_lock(&clk_regmap_lock);
+			list_add(&rclk->list_node, &clk_regmap_critical_list);
+			spin_unlock(&clk_regmap_lock);
 			return 0;
+		}
 	}
 
 	ret = devm_clk_hw_register(dev, &rclk->hw);
@@ -350,6 +356,8 @@ void clk_restore_critical_clocks(struct device *dev)
 	struct qcom_cc_desc *desc = dev_get_drvdata(dev);
 	struct regmap *regmap = dev_get_regmap(dev, NULL);
 	struct critical_clk_offset *cclks = desc->critical_clk_en;
+	const struct clk_ops *ops;
+	struct clk_regmap *rclk;
 	int i;
 
 	if (!regmap)
@@ -358,5 +366,16 @@ void clk_restore_critical_clocks(struct device *dev)
 	for (i = 0; i < desc->num_critical_clk; i++)
 		regmap_update_bits(regmap, cclks[i].offset, cclks[i].mask,
 					 cclks[i].mask);
+
+	spin_lock(&clk_regmap_lock);
+	list_for_each_entry(rclk, &clk_regmap_critical_list, list_node) {
+		if (rclk->dev != dev)
+			continue;
+
+		ops = rclk->hw.init->ops;
+		if (ops && ops->enable)
+			ops->enable(&rclk->hw);
+	}
+	spin_unlock(&clk_regmap_lock);
 }
 EXPORT_SYMBOL(clk_restore_critical_clocks);

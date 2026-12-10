@@ -26,6 +26,7 @@ static unsigned long(attrs);
 
 static struct qmi_handle *mem_share_svc_handle;
 static uint64_t bootup_request;
+static bool modem_down;
 
 /* Memshare Driver Structure */
 struct memshare_driver {
@@ -157,10 +158,12 @@ static int modem_notifier_cb(struct notifier_block *this, unsigned long code,
 
 	case QCOM_SSR_AFTER_SHUTDOWN:
 		trace_rproc_qcom_event("modem", "QCOM_SSR_AFTER_SHUTDOWN", "modem_notifier-enter");
+		modem_down = true;
 		break;
 
 	case QCOM_SSR_BEFORE_POWERUP:
 		trace_rproc_qcom_event("modem", "QCOM_SSR_BEFORE_POWERUP", "modem_notifier-enter");
+		modem_down = false;
 		break;
 
 	case QCOM_SSR_AFTER_POWERUP:
@@ -808,7 +811,7 @@ static int memshare_probe(struct platform_device *pdev)
 		return rc;
 	}
 
-	qcom_register_ssr_notifier("modem", &nb);
+	qcom_register_ssr_notifier("mpss", &nb);
 	dev_dbg(memsh_drv->dev, "memshare: Memshare inited\n");
 
 	return 0;
@@ -827,6 +830,59 @@ static int memshare_remove(struct platform_device *pdev)
 	return 0;
 }
 
+#ifdef CONFIG_HIBERNATION
+/*
+ * The hibernation snapshot reads every allocated page, and the blocks mapped
+ * exclusively to the modem fault in the hypervisor. Take them back; the modem
+ * requests its blocks again when it boots, which maps them anew.
+ */
+static int memshare_freeze(struct device *dev)
+{
+	int dest_vmids[1] = {VMID_HLOS};
+	int dest_perms[1] = {PERM_READ | PERM_WRITE | PERM_EXEC};
+	struct memshare_hyp_mapping *source;
+	int i, ret = 0;
+
+	if (!memsh_drv || dev != memsh_drv->dev)
+		return 0;
+
+	mutex_lock(&memsh_drv->mem_share);
+	for (i = 0; i < MAX_CLIENTS; i++) {
+		if (!memblock[i].allotted || !memblock[i].hyp_mapping ||
+		    is_shared_mapping(&memblock[i]))
+			continue;
+
+		if (!modem_down) {
+			dev_err(dev, "memshare: modem is up, client id %d still owns its memory\n",
+				memblock[i].client_id);
+			ret = -EBUSY;
+			break;
+		}
+
+		source = &memblock[i].hyp_map_info;
+		ret = hyp_assign_phys(memblock[i].phy_addr, memblock[i].size,
+				      source->vmids, source->num_vmids,
+				      dest_vmids, dest_perms, 1);
+		if (ret) {
+			dev_err(dev, "memshare: failed to unmap client id %d: %d\n",
+				memblock[i].client_id, ret);
+			break;
+		}
+		memblock[i].hyp_mapping = 0;
+		dev_info(dev, "memshare: unmapped client id %d (%pa, %u bytes) for hibernation\n",
+			 memblock[i].client_id, &memblock[i].phy_addr,
+			 memblock[i].size);
+	}
+	mutex_unlock(&memsh_drv->mem_share);
+
+	return ret;
+}
+
+static const struct dev_pm_ops memshare_pm_ops = {
+	.freeze = memshare_freeze,
+};
+#endif
+
 static const struct of_device_id memshare_match_table[] = {
 	{ .compatible = "qcom,memshare", },
 	{ .compatible = "qcom,memshare-peripheral", },
@@ -841,6 +897,9 @@ static struct platform_driver memshare_pdriver = {
 	.driver = {
 		.name   = "memshare",
 		.of_match_table = memshare_match_table,
+#ifdef CONFIG_HIBERNATION
+		.pm = &memshare_pm_ops,
+#endif
 	},
 };
 

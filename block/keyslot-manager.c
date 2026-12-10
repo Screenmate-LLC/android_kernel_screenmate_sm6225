@@ -427,7 +427,13 @@ void blk_ksm_reprogram_all_keys(struct blk_keyslot_manager *ksm)
 			continue;
 
 		err = ksm->ksm_ll_ops.keyslot_program(ksm, key, slot);
-		WARN_ON(err);
+		/*
+		 * The slot stays in use: without its key, reads return garbage
+		 * and writes destroy the data on the storage.
+		 */
+		if (err)
+			panic("blk-crypto: keyslot %u not reprogrammed: %d\n",
+			      slot, err);
 	}
 	up_write(&ksm->lock);
 }

@@ -290,6 +290,11 @@ int __scm_smc_call(struct device *dev, const struct qcom_scm_desc *desc,
 		res->result[2] = smc_res.a3;
 	}
 
+	/* The remapped errno hides whether TZ rejected the buffer or the key */
+	if (smc_res.a0 && desc->svc == QCOM_SCM_SVC_ES)
+		pr_err("ES cmd %#x failed: TZ result %ld\n", desc->cmd,
+		       (long)smc_res.a0);
+
 	ret = (long)smc_res.a0 ? qcom_scm_remap_error(smc_res.a0) : 0;
 
 	return ret;
