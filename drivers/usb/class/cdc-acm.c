@@ -1344,7 +1344,10 @@ made_compressed_probe:
 	acm->port.ops = &acm_port_ops;
 
 	ctrlsize = usb_endpoint_maxp(epctrl);
-	readsize = usb_endpoint_maxp(epread) *
+	if (quirks & LARGE_RX_URB)
+		readsize = usb_endpoint_maxp(epread) * 16;
+	else
+		readsize = usb_endpoint_maxp(epread) *
 				(quirks == SINGLE_RX_URB ? 1 : 2);
 	acm->combined_interfaces = combined_interfaces;
 	acm->writesize = usb_endpoint_maxp(epwrite) * 20;
@@ -2001,6 +2004,14 @@ static const struct usb_device_id acm_ids[] = {
 
 	/* CH343 supports CAP_BRK, but doesn't advertise it */
 	{ USB_DEVICE(0x1a86, 0x55d3), .driver_info = MISSING_CAP_BRK, },
+
+	/*
+	 * Screenmate nRF MCU and its MCUboot (Zephyr): streams CAN frames and
+	 * ends every transfer with a short packet, so big URBs add no latency.
+	 */
+	{ USB_DEVICE_AND_INTERFACE_INFO(0x2fe3, 0x0100, USB_CLASS_COMM,
+		USB_CDC_SUBCLASS_ACM, USB_CDC_PROTO_NONE),
+	.driver_info = LARGE_RX_URB, },
 
 	/* control interfaces without any protocol set */
 	{ USB_INTERFACE_INFO(USB_CLASS_COMM, USB_CDC_SUBCLASS_ACM,
