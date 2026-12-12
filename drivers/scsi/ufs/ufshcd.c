@@ -9313,11 +9313,12 @@ static void ufshcd_wl_shutdown(struct device *dev)
 /**
  * ufshcd_suspend - helper function for suspend operations
  * @hba: per adapter instance
+ * @keep_vregs: leave the device regulators as they are
  *
  * This function will put disable irqs, turn off clocks
  * and set vreg and hba-vreg in lpm mode.
  */
-static int ufshcd_suspend(struct ufs_hba *hba)
+static int ufshcd_suspend(struct ufs_hba *hba, bool keep_vregs)
 {
 	int ret;
 
@@ -9339,7 +9340,8 @@ static int ufshcd_suspend(struct ufs_hba *hba)
 					hba->clk_gating.state);
 	}
 
-	ufshcd_vreg_set_lpm(hba);
+	if (!keep_vregs)
+		ufshcd_vreg_set_lpm(hba);
 	/* Put the host controller in low power mode if possible */
 	ufshcd_hba_vreg_set_lpm(hba);
 	return ret;
@@ -9386,6 +9388,23 @@ out:
 #endif /* CONFIG_PM */
 
 #ifdef CONFIG_PM_SLEEP
+static int __ufshcd_system_suspend(struct device *dev, bool keep_vregs)
+{
+	struct ufs_hba *hba = dev_get_drvdata(dev);
+	int ret = 0;
+	ktime_t start = ktime_get();
+
+	if (pm_runtime_suspended(hba->dev))
+		goto out;
+
+	ret = ufshcd_suspend(hba, keep_vregs);
+out:
+	trace_ufshcd_system_suspend(dev_name(hba->dev), ret,
+		ktime_to_us(ktime_sub(ktime_get(), start)),
+		hba->curr_dev_pwr_mode, hba->uic_link_state);
+	return ret;
+}
+
 /**
  * ufshcd_system_suspend - system suspend callback
  * @dev: Device associated with the UFS controller.
@@ -9397,19 +9416,7 @@ out:
  */
 int ufshcd_system_suspend(struct device *dev)
 {
-	struct ufs_hba *hba = dev_get_drvdata(dev);
-	int ret = 0;
-	ktime_t start = ktime_get();
-
-	if (pm_runtime_suspended(hba->dev))
-		goto out;
-
-	ret = ufshcd_suspend(hba);
-out:
-	trace_ufshcd_system_suspend(dev_name(hba->dev), ret,
-		ktime_to_us(ktime_sub(ktime_get(), start)),
-		hba->curr_dev_pwr_mode, hba->uic_link_state);
-	return ret;
+	return __ufshcd_system_suspend(dev, false);
 }
 EXPORT_SYMBOL(ufshcd_system_suspend);
 
@@ -9458,7 +9465,7 @@ int ufshcd_runtime_suspend(struct device *dev)
 	int ret;
 	ktime_t start = ktime_get();
 
-	ret = ufshcd_suspend(hba);
+	ret = ufshcd_suspend(hba, false);
 
 	trace_ufshcd_runtime_suspend(dev_name(hba->dev), ret,
 		ktime_to_us(ktime_sub(ktime_get(), start)),
@@ -9505,7 +9512,7 @@ EXPORT_SYMBOL(ufshcd_runtime_resume);
 int ufshcd_shutdown(struct ufs_hba *hba)
 {
 	if (ufshcd_is_ufs_dev_poweroff(hba) && ufshcd_is_link_off(hba))
-		ufshcd_suspend(hba);
+		ufshcd_suspend(hba, false);
 
 	hba->is_powered = false;
 	/* allow force shutdown even in case of errors */
@@ -9540,9 +9547,13 @@ EXPORT_SYMBOL_GPL(ufshcd_remove);
 #ifdef CONFIG_PM_SLEEP
 int ufshcd_system_freeze(struct device *dev)
 {
-
-	return ufshcd_system_suspend(dev);
-
+	/*
+	 * The image keeps the regulator votes made here, and the restore
+	 * resends them before this device is restored. The bootloader leaves
+	 * the device running: VCCQ2 in LPM trips its over-current protection
+	 * and VCC off cuts the power under load.
+	 */
+	return __ufshcd_system_suspend(dev, true);
 }
 EXPORT_SYMBOL_GPL(ufshcd_system_freeze);
 
