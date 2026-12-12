@@ -71,111 +71,95 @@ struct cmd_rsp {
 	uint32_t status;
 };
 
+/* Per page data the crypto API needs in the linear map */
+struct page_crypt {
+	u8 iv[IV_SIZE];
+	u8 tag[AUTH_SIZE];
+};
+
 static struct qcom_crypto_params *params;
 static struct crypto_aead *tfm;
-static struct aead_request *req;
-static u8 iv_size;
 static u8 key[AES256_KEY_SIZE];
 static struct qseecom_handle *app_handle;
-static int first_encrypt;
-static void *temp_out_buf;
-static int pos;
+static unsigned long pos;
 static uint8_t *authslot_start;
+static unsigned long auth_count;
 static unsigned short root_swap_dev;
 static struct work_struct save_params_work;
 static struct completion write_done;
-static unsigned char iv[IV_SIZE];
-
-static void init_sg(struct scatterlist *sg, void *data, unsigned int size)
-{
-	sg_init_table(sg, 2);
-	sg_set_buf(&sg[0], params->aad, sizeof(params->aad));
-	sg_set_buf(&sg[1], data, size);
-}
-
-static void save_auth(uint8_t *out_buf)
-{
-	memcpy(authslot_start + (pos * AUTH_SIZE), out_buf + PAGE_SIZE,
-		AUTH_SIZE);
-	pos++;
-}
 
 static void skip_swap_map_write(void *data, bool *skip)
 {
 	*skip = true;
 }
 
-static void increment_iv(unsigned char *iv, u8 size)
+/* The IV of image page @index is the base IV plus @index + 1, big endian */
+static void page_iv(u8 *iv, unsigned long index)
 {
+	u64 sum = (u64)index + 1;
 	int i;
-	u16 num, carry = 1;
 
-	i = size - 1;
-	do {
-		num = (u8)iv[i];
-		num += carry;
-		iv[i] = num & 0xFF;
-		carry = (num > 0xFF) ? 1 : 0;
-		i--;
-	} while (i >= 0 && carry != 0);
+	memcpy(iv, params->iv, IV_SIZE);
+	for (i = IV_SIZE - 1; i >= 0 && sum; i--) {
+		sum += iv[i];
+		iv[i] = sum & 0xFF;
+		sum >>= 8;
+	}
+}
+
+static int encrypt_page_at(void *buf, unsigned long index)
+{
+	struct scatterlist sg[3];
+	struct aead_request *req;
+	struct crypto_wait wait;
+	struct page_crypt *pc;
+	int ret;
+
+	if (index >= auth_count)
+		return -ENOSPC;
+
+	pc = kmalloc(sizeof(*pc), GFP_NOIO);
+	req = aead_request_alloc(tfm, GFP_NOIO);
+	if (!pc || !req) {
+		ret = -ENOMEM;
+		goto out;
+	}
+
+	page_iv(pc->iv, index);
+	sg_init_table(sg, 3);
+	sg_set_buf(&sg[0], params->aad, sizeof(params->aad));
+	sg_set_buf(&sg[1], buf, PAGE_SIZE);
+	sg_set_buf(&sg[2], pc->tag, AUTH_SIZE);
+
+	crypto_init_wait(&wait);
+	aead_request_set_callback(req, CRYPTO_TFM_REQ_MAY_BACKLOG,
+				  crypto_req_done, &wait);
+	aead_request_set_ad(req, sizeof(params->aad));
+	/* In place, the tag lands in sg[2] */
+	aead_request_set_crypt(req, sg, sg, PAGE_SIZE, pc->iv);
+	ret = crypto_wait_req(crypto_aead_encrypt(req), &wait);
+	if (ret)
+		pr_err("Error encrypting data: %d\n", ret);
+	else
+		memcpy(authslot_start + index * AUTH_SIZE, pc->tag, AUTH_SIZE);
+out:
+	aead_request_free(req);
+	kfree(pc);
+	return ret;
 }
 
 static void encrypt_page(void *data, void *buf)
 {
-	struct scatterlist sg_in[2], sg_out[2];
-	struct crypto_wait wait;
-	int ret = 0;
+	encrypt_page_at(buf, pos++);
+}
 
-	/* Allocate a request object */
-	req = aead_request_alloc(tfm, GFP_KERNEL);
-	if (!req) {
-		ret = -ENOMEM;
-		goto err_aead;
-	}
+static void encrypt_page_index(void *data, void *buf, unsigned long index,
+			       int *ret)
+{
+	int err = encrypt_page_at(buf, index);
 
-	crypto_init_wait(&wait);
-	aead_request_set_callback(req, CRYPTO_TFM_REQ_MAY_BACKLOG,
-				crypto_req_done, &wait);
-
-	ret = crypto_aead_setauthsize(tfm, AUTH_SIZE);
-	iv_size = crypto_aead_ivsize(tfm);
-	if (iv_size && first_encrypt) {
-		get_random_bytes(params->iv, iv_size);
-		memcpy((void *)iv, params->iv, IV_SIZE);
-	}
-
-	ret = crypto_aead_setkey(tfm, key, AES256_KEY_SIZE);
-	if (ret) {
-		pr_err("Error setting key: %d\n", ret);
-		goto out;
-	}
-	crypto_aead_clear_flags(tfm, ~0);
-
-	memset(temp_out_buf, 0, 2 * PAGE_SIZE);
-	init_sg(sg_in, buf, PAGE_SIZE);
-	init_sg(sg_out, temp_out_buf, PAGE_SIZE + AUTH_SIZE);
-	aead_request_set_ad(req, sizeof(params->aad));
-
-	increment_iv(iv, IV_SIZE);
-	aead_request_set_crypt(req, sg_in, sg_out, PAGE_SIZE, iv);
-	crypto_aead_encrypt(req);
-	ret = crypto_wait_req(ret, &wait);
-	if (ret) {
-		pr_err("Error encrypting data: %d\n", ret);
-		goto out;
-	}
-
-	memcpy(buf, temp_out_buf, PAGE_SIZE);
-	save_auth(temp_out_buf);
-
-	if (first_encrypt)
-		first_encrypt = 0;
-
-out:
-	aead_request_free(req);
-	return;
-err_aead:
-	free_pages((unsigned long)temp_out_buf, 1);
+	if (err)
+		*ret = err;
 }
 
 static int read_authpage_count(void)
@@ -446,11 +430,6 @@ static int alloc_auth_memory(void)
 
 void deinit_aes_encrypt(void)
 {
-	if (temp_out_buf) {
-		free_pages((unsigned long)temp_out_buf, 1);
-		temp_out_buf = NULL;
-	}
-
 	if (tfm) {
 		crypto_free_aead(tfm);
 		tfm = NULL;
@@ -488,12 +467,6 @@ static int hibernate_pm_notifier(struct notifier_block *nb,
 			goto err_setkey;
 		}
 
-		temp_out_buf = (void *)__get_free_pages(GFP_KERNEL, 1);
-		if (!temp_out_buf) {
-			pr_err("%s: Failed alloc_auth_memory %d\n", __func__, ret);
-			ret = -1;
-			goto err_setkey;
-		}
 		init_completion(&write_done);
 		break;
 
@@ -534,17 +507,31 @@ static void init_aes_encrypt(void *data, void *unused)
 	 * Save the Auth data of all pages locally and return only the
 	 * encrypted page to the caller. Allocate memory to save the auth.
 	 */
+	auth_count = 0;
 	ret = alloc_auth_memory();
 	if (ret) {
 		pr_err("%s: Failed alloc_auth_memory %d\n", __func__, ret);
 		goto err_auth;
 	}
 
-	first_encrypt = 1;
+	/* Pages are encrypted concurrently from here on */
+	ret = crypto_aead_setauthsize(tfm, AUTH_SIZE);
+	if (!ret)
+		ret = crypto_aead_setkey(tfm, key, AES256_KEY_SIZE);
+	if (ret) {
+		pr_err("%s: Failed to set the key: %d\n", __func__, ret);
+		goto err_key;
+	}
+
+	get_random_bytes(params->iv, IV_SIZE);
 	pos = 0;
 	memcpy(params->aad, "SECURE_S2D!!", sizeof(params->aad));
 	params->authsize = AUTH_SIZE;
+	auth_count = params->authslot_count;
 	return;
+err_key:
+	vfree(authslot_start);
+	authslot_start = NULL;
 err_auth:
 	memset(params->key_blob, 0, WRAPPED_KEY_SIZE);
 	memset(key, 0, AES256_KEY_SIZE);
@@ -559,6 +546,7 @@ static int __init qcom_secure_hibernattion_init(void)
 	int ret;
 
 	register_trace_android_vh_encrypt_page(encrypt_page, NULL);
+	register_trace_android_vh_encrypt_page_index(encrypt_page_index, NULL);
 	register_trace_android_vh_init_aes_encrypt(init_aes_encrypt, NULL);
 	register_trace_android_vh_skip_swap_map_write(skip_swap_map_write, NULL);
 	register_trace_android_vh_post_image_save(save_params_to_disk, NULL);

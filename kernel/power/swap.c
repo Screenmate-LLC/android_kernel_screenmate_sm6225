@@ -25,6 +25,7 @@
 #include <linux/pm.h>
 #include <linux/slab.h>
 #include <linux/lzo.h>
+#include <linux/lz4.h>
 #include <linux/vmalloc.h>
 #include <linux/cpumask.h>
 #include <linux/atomic.h>
@@ -101,11 +102,14 @@ struct swap_map_handle {
 	unsigned int k;
 	unsigned long reqd_free_pages;
 	u32 crc32;
+	unsigned int cmp_pages;
 };
 
 struct swsusp_header {
 	char reserved[PAGE_SIZE - 20 - sizeof(sector_t) - sizeof(int) -
-	              sizeof(u32)];
+		      3 * sizeof(u32)];
+	u32	cmp_pages;		/* SF_LZ4_MODE: compressed data pages */
+	u32	cmp_block_pages;	/* SF_LZ4_MODE: image pages per block */
 	u32	crc32;
 	sector_t image;
 	unsigned int flags;	/* Flags to pass to the "boot" kernel */
@@ -114,6 +118,17 @@ struct swsusp_header {
 } __packed;
 
 static struct swsusp_header *swsusp_header;
+
+/* Image pages compressed as one LZ4 block */
+#define LZ4_BLOCK_PAGES	32
+#define LZ4_BLOCK_SIZE	(LZ4_BLOCK_PAGES * PAGE_SIZE)
+
+/* Blocks being compressed or waiting to be written */
+#define LZ4_SLOTS	16
+
+/* Image pages written with one bio, and the bios in flight */
+#define LZ4_BIO_PAGES	64
+#define LZ4_BIOS	32
 
 /**
  *	The following functions are used for tracing the allocated
@@ -329,6 +344,13 @@ static int mark_swapfiles(struct swap_map_handle *handle, unsigned int flags)
 		swsusp_header->flags = flags;
 		if (flags & SF_CRC32_MODE)
 			swsusp_header->crc32 = handle->crc32;
+		if (flags & SF_LZ4_MODE) {
+			swsusp_header->cmp_pages = handle->cmp_pages;
+			swsusp_header->cmp_block_pages = LZ4_BLOCK_PAGES;
+		} else {
+			swsusp_header->cmp_pages = 0;
+			swsusp_header->cmp_block_pages = 0;
+		}
 		error = hib_submit_io(REQ_OP_WRITE, REQ_SYNC,
 				      swsusp_resume_block, swsusp_header, NULL);
 	} else {
@@ -447,19 +469,13 @@ err_close:
 	return ret;
 }
 
-static int swap_write_page(struct swap_map_handle *handle, void *buf,
-		struct hib_bio_batch *hb)
+/* Records the swap slot of a page written by the caller */
+static int swap_map_add(struct swap_map_handle *handle, sector_t offset,
+			struct hib_bio_batch *hb)
 {
 	int error = 0;
-	sector_t offset;
 	bool skip = false;
 
-	if (!handle->cur)
-		return -EINVAL;
-	offset = alloc_swapdev_block(root_swap);
-	error = write_page(buf, offset, hb);
-	if (error)
-		return error;
 	handle->cur->entries[handle->k++] = offset;
 	if (handle->k >= MAP_PAGE_ENTRIES) {
 		offset = alloc_swapdev_block(root_swap);
@@ -489,6 +505,21 @@ static int swap_write_page(struct swap_map_handle *handle, void *buf,
 	}
  out:
 	return error;
+}
+
+static int swap_write_page(struct swap_map_handle *handle, void *buf,
+		struct hib_bio_batch *hb)
+{
+	int error;
+	sector_t offset;
+
+	if (!handle->cur)
+		return -EINVAL;
+	offset = alloc_swapdev_block(root_swap);
+	error = write_page(buf, offset, hb);
+	if (error)
+		return error;
+	return swap_map_add(handle, offset, hb);
 }
 
 static int flush_swap_writer(struct swap_map_handle *handle)
@@ -889,6 +920,383 @@ out_clean:
 }
 
 /**
+ * Structure used for LZ4 data compression.
+ */
+struct lz4_slot {
+	struct work_struct work;
+	struct completion done;
+	void *src[LZ4_BLOCK_PAGES];               /* image pages */
+	unsigned int nr_src;                      /* number of image pages */
+	int cmp_len;                              /* 0 if stored uncompressed */
+	unsigned char unc[LZ4_BLOCK_SIZE];        /* uncompressed buffer */
+	unsigned char cmp[LZ4_BLOCK_SIZE];        /* compressed buffer */
+	unsigned char wrk[LZ4_MEM_COMPRESS];      /* compression workspace */
+};
+
+static void lz4_compress_work(struct work_struct *work)
+{
+	struct lz4_slot *s = container_of(work, struct lz4_slot, work);
+	int len = s->nr_src * PAGE_SIZE;
+	unsigned int i;
+
+	for (i = 0; i < s->nr_src; i++)
+		memcpy(s->unc + i * PAGE_SIZE, s->src[i], PAGE_SIZE);
+	/* A block that does not get smaller is stored */
+	s->cmp_len = LZ4_compress_default(s->unc, s->cmp, len, len - 1,
+					  s->wrk);
+	complete(&s->done);
+}
+
+/* Pages encrypted and written by one work item */
+struct lz4_batch {
+	struct work_struct work;
+	struct page *pages[LZ4_BIO_PAGES];
+	sector_t offsets[LZ4_BIO_PAGES];          /* swap slots */
+	unsigned int nr;                          /* pages filled */
+	unsigned long first;                      /* image index of pages[0] */
+	bool queued;                              /* until done completes */
+	atomic_t count;                           /* bios, +1 while submitting */
+	struct completion done;
+	int error;
+};
+
+/* Packs the blocks into pages that the batch works encrypt and write */
+struct lz4_writer {
+	struct swap_map_handle *handle;
+	struct workqueue_struct *wq;
+	struct lz4_batch *batches;
+	unsigned int nr_batch;                    /* batches queued */
+	size_t fill;                              /* bytes of the page filled */
+	unsigned int pages;                       /* pages written */
+};
+
+static void lz4_end_io(struct bio *bio)
+{
+	struct lz4_batch *b = bio->bi_private;
+
+	if (bio->bi_status)
+		b->error = blk_status_to_errno(bio->bi_status);
+	if (atomic_dec_and_test(&b->count))
+		complete(&b->done);
+	bio_put(bio);
+}
+
+static void lz4_batch_work(struct work_struct *work)
+{
+	struct lz4_batch *b = container_of(work, struct lz4_batch, work);
+	struct bio *bio = NULL;
+	struct blk_plug plug;
+	unsigned int i;
+
+	for (i = 0; i < b->nr && !b->error; i++)
+		trace_android_vh_encrypt_page_index(page_address(b->pages[i]),
+						    b->first + i, &b->error);
+
+	blk_start_plug(&plug);
+	for (i = 0; i < b->nr && !b->error; i++) {
+		if (bio && b->offsets[i] != b->offsets[i - 1] + 1) {
+			submit_bio(bio);
+			bio = NULL;
+		}
+		if (!bio) {
+			bio = bio_alloc(GFP_NOIO | __GFP_HIGH, b->nr - i);
+			bio->bi_iter.bi_sector = b->offsets[i] *
+						 (PAGE_SIZE >> 9);
+			bio_set_dev(bio, hib_resume_bdev);
+			bio_set_op_attrs(bio, REQ_OP_WRITE, REQ_SYNC);
+			bio->bi_end_io = lz4_end_io;
+			bio->bi_private = b;
+			atomic_inc(&b->count);
+		}
+		bio_add_page(bio, b->pages[i], PAGE_SIZE, 0);
+	}
+	if (bio)
+		submit_bio(bio);
+	blk_finish_plug(&plug);
+
+	if (atomic_dec_and_test(&b->count))
+		complete(&b->done);
+}
+
+static struct lz4_batch *lz4_cur_batch(struct lz4_writer *w)
+{
+	return &w->batches[w->nr_batch % LZ4_BIOS];
+}
+
+static int lz4_wait_batch(struct lz4_batch *b)
+{
+	if (!b->queued)
+		return 0;
+	wait_for_completion(&b->done);
+	b->queued = false;
+	return b->error;
+}
+
+/* Queues the batch filled and waits for the next one to be free */
+static int lz4_next_batch(struct lz4_writer *w)
+{
+	struct lz4_batch *b = lz4_cur_batch(w);
+	int ret;
+
+	b->first = w->pages - b->nr;
+	b->error = 0;
+	atomic_set(&b->count, 1);
+	reinit_completion(&b->done);
+	b->queued = true;
+	queue_work(w->wq, &b->work);
+	w->nr_batch++;
+
+	b = lz4_cur_batch(w);
+	ret = lz4_wait_batch(b);
+	b->nr = 0;
+	return ret;
+}
+
+static int lz4_write_page(struct lz4_writer *w)
+{
+	struct lz4_batch *b = lz4_cur_batch(w);
+	sector_t offset;
+	int ret;
+
+	memset(page_address(b->pages[b->nr]) + w->fill, 0,
+	       PAGE_SIZE - w->fill);
+	w->fill = 0;
+
+	offset = alloc_swapdev_block(root_swap);
+	if (!offset)
+		return -ENOSPC;
+	ret = swap_map_add(w->handle, offset, NULL);
+	if (ret)
+		return ret;
+
+	b->offsets[b->nr++] = offset;
+	w->pages++;
+	if (b->nr == LZ4_BIO_PAGES)
+		return lz4_next_batch(w);
+	return 0;
+}
+
+static int lz4_write(struct lz4_writer *w, const void *buf, size_t len)
+{
+	struct lz4_batch *b;
+	size_t n;
+	int ret;
+
+	while (len) {
+		b = lz4_cur_batch(w);
+		n = min_t(size_t, len, PAGE_SIZE - w->fill);
+		memcpy(page_address(b->pages[b->nr]) + w->fill, buf, n);
+		w->fill += n;
+		buf += n;
+		len -= n;
+		if (w->fill == PAGE_SIZE) {
+			ret = lz4_write_page(w);
+			if (ret)
+				return ret;
+		}
+	}
+	return 0;
+}
+
+static int lz4_flush(struct lz4_writer *w)
+{
+	return w->fill ? lz4_write_page(w) : 0;
+}
+
+static int lz4_writer_init(struct lz4_writer *w,
+			   struct swap_map_handle *handle,
+			   struct workqueue_struct *wq)
+{
+	unsigned int i, j;
+
+	w->handle = handle;
+	w->wq = wq;
+	w->batches = vzalloc(array_size(LZ4_BIOS, sizeof(*w->batches)));
+	if (!w->batches)
+		return -ENOMEM;
+	for (i = 0; i < LZ4_BIOS; i++) {
+		INIT_WORK(&w->batches[i].work, lz4_batch_work);
+		init_completion(&w->batches[i].done);
+		for (j = 0; j < LZ4_BIO_PAGES; j++) {
+			w->batches[i].pages[j] = alloc_page(GFP_NOIO |
+							    __GFP_HIGH);
+			if (!w->batches[i].pages[j])
+				return -ENOMEM;
+		}
+	}
+	return 0;
+}
+
+/* Writes the last batch out and waits for all of them */
+static int lz4_writer_finish(struct lz4_writer *w)
+{
+	unsigned int i;
+	int ret = 0, err;
+
+	if (lz4_cur_batch(w)->nr)
+		ret = lz4_next_batch(w);
+	for (i = 0; i < LZ4_BIOS; i++) {
+		err = lz4_wait_batch(&w->batches[i]);
+		if (!ret)
+			ret = err;
+	}
+	return ret;
+}
+
+static void lz4_writer_free(struct lz4_writer *w)
+{
+	unsigned int i, j;
+
+	if (!w->batches)
+		return;
+	for (i = 0; i < LZ4_BIOS; i++)
+		for (j = 0; j < LZ4_BIO_PAGES; j++)
+			if (w->batches[i].pages[j])
+				__free_page(w->batches[i].pages[j]);
+	vfree(w->batches);
+}
+
+static int lz4_write_block(struct lz4_writer *w, struct lz4_slot *s,
+			   __le32 *len)
+{
+	wait_for_completion(&s->done);
+	if (s->cmp_len) {
+		*len = cpu_to_le32(s->cmp_len);
+		return lz4_write(w, s->cmp, s->cmp_len);
+	}
+	*len = cpu_to_le32(s->nr_src * PAGE_SIZE);
+	return lz4_write(w, s->unc, s->nr_src * PAGE_SIZE);
+}
+
+/**
+ * save_image_lz4 - Save the suspend image for the bootloader to restore.
+ * @handle: Swap map handle to use for saving the image.
+ * @snapshot: Image to read data from.
+ * @nr_to_write: Number of pages to save.
+ * @nr_meta: Number of PFN index pages at the start of the image.
+ *
+ * The PFN index pages are written as save_image() writes them. The data pages
+ * follow as LZ4 blocks of LZ4_BLOCK_PAGES, packed back to back, then the
+ * little endian u32 stored length of every block. A block stored with the
+ * length of its data is not compressed. Every page is passed to the
+ * encryption hook.
+ */
+static int save_image_lz4(struct swap_map_handle *handle,
+			  struct snapshot_handle *snapshot,
+			  unsigned int nr_to_write, unsigned int nr_meta)
+{
+	unsigned int nr_blocks, index_pages, submitted = 0, written = 0;
+	unsigned int i, n;
+	struct workqueue_struct *wq = NULL;
+	struct lz4_slot *slots = NULL, *s;
+	struct lz4_writer w = {};
+	__le32 *index = NULL;
+	ktime_t start, stop;
+	int ret, err2;
+
+	nr_blocks = DIV_ROUND_UP(nr_to_write - nr_meta, LZ4_BLOCK_PAGES);
+	index_pages = DIV_ROUND_UP(nr_blocks * sizeof(*index), PAGE_SIZE);
+
+	wq = alloc_workqueue("image_compress", WQ_UNBOUND,
+			     max(num_online_cpus() - 1, 1U));
+	ret = wq ? lz4_writer_init(&w, handle, wq) : -ENOMEM;
+	index = vzalloc(index_pages * PAGE_SIZE);
+	slots = vmalloc(array_size(LZ4_SLOTS, sizeof(*slots)));
+	if (ret || !index || !slots) {
+		pr_err("Failed to allocate LZ4 data\n");
+		ret = -ENOMEM;
+		goto out_clean;
+	}
+	for (i = 0; i < LZ4_SLOTS; i++) {
+		INIT_WORK(&slots[i].work, lz4_compress_work);
+		init_completion(&slots[i].done);
+	}
+
+	pr_info("Compressing and saving image data (%u pages)...\n",
+		nr_to_write);
+	start = ktime_get();
+	for (i = 0; i < nr_meta; i++) {
+		ret = snapshot_read_next(snapshot);
+		if (ret <= 0) {
+			ret = ret ? : -EFAULT;
+			goto out_finish;
+		}
+		ret = lz4_write(&w, data_of(*snapshot), PAGE_SIZE);
+		if (ret)
+			goto out_finish;
+	}
+
+	for (;;) {
+		if (submitted - written == LZ4_SLOTS) {
+			s = &slots[written % LZ4_SLOTS];
+			ret = lz4_write_block(&w, s, &index[written++]);
+			if (ret)
+				goto out_finish;
+		}
+
+		/* Without highmem these point into the image itself */
+		s = &slots[submitted % LZ4_SLOTS];
+		for (n = 0; n < LZ4_BLOCK_PAGES; n++) {
+			ret = snapshot_read_next(snapshot);
+			if (ret <= 0)
+				break;
+			s->src[n] = data_of(*snapshot);
+		}
+		if (ret < 0)
+			goto out_finish;
+		if (!n)
+			break;
+
+		s->nr_src = n;
+		reinit_completion(&s->done);
+		queue_work(wq, &s->work);
+		submitted++;
+	}
+
+	while (written < submitted) {
+		s = &slots[written % LZ4_SLOTS];
+		ret = lz4_write_block(&w, s, &index[written++]);
+		if (ret)
+			goto out_finish;
+	}
+	ret = lz4_flush(&w);
+	if (ret)
+		goto out_finish;
+	handle->cmp_pages = w.pages - nr_meta;
+
+	/* The encryption hook has a tag slot for every image page */
+	if (w.pages + index_pages > nr_to_write + 1) {
+		pr_err("Image does not compress\n");
+		ret = -ENOSPC;
+		goto out_finish;
+	}
+	ret = lz4_write(&w, index, nr_blocks * sizeof(*index));
+	if (!ret)
+		ret = lz4_flush(&w);
+
+out_finish:
+	while (written < submitted)
+		wait_for_completion(&slots[written++ % LZ4_SLOTS].done);
+	err2 = lz4_writer_finish(&w);
+	stop = ktime_get();
+	if (!ret)
+		ret = err2;
+	if (!ret)
+		pr_info("Image saving done, %u data pages compressed to %u\n",
+			nr_to_write - nr_meta, handle->cmp_pages);
+	swsusp_show_speed(start, stop, nr_to_write, "Wrote");
+	trace_android_vh_post_image_save(root_swap);
+out_clean:
+	if (wq)
+		destroy_workqueue(wq);
+	vfree(slots);
+	vfree(index);
+	lz4_writer_free(&w);
+
+	return ret;
+}
+
+/**
  *	enough_swap - Make sure we have enough swap to save the image.
  *
  *	Returns TRUE or FALSE after checking the total amount of swap
@@ -921,7 +1329,7 @@ int swsusp_write(unsigned int flags)
 	struct swap_map_handle handle;
 	struct snapshot_handle snapshot;
 	struct swsusp_info *header;
-	unsigned long pages;
+	unsigned long pages, nr_meta;
 	int error;
 
 	pages = snapshot_get_image_size();
@@ -947,11 +1355,16 @@ int swsusp_write(unsigned int flags)
 		goto out_finish;
 	}
 	header = (struct swsusp_info *)data_of(snapshot);
+	nr_meta = pages - header->image_pages - 1;
 	error = swap_write_page(&handle, header, NULL);
 	if (!error) {
-		error = (flags & SF_NOCOMPRESS_MODE) ?
-			save_image(&handle, &snapshot, pages - 1) :
-			save_image_lzo(&handle, &snapshot, pages - 1);
+		if (flags & SF_NOCOMPRESS_MODE)
+			error = save_image(&handle, &snapshot, pages - 1);
+		else if (flags & SF_LZ4_MODE)
+			error = save_image_lz4(&handle, &snapshot, pages - 1,
+					       nr_meta);
+		else
+			error = save_image_lzo(&handle, &snapshot, pages - 1);
 	}
 out_finish:
 	error = swap_writer_finish(&handle, flags, error);
@@ -1507,6 +1920,10 @@ int swsusp_read(unsigned int *flags_p)
 	error = get_swap_reader(&handle, flags_p);
 	if (error)
 		goto end;
+	if (*flags_p & SF_LZ4_MODE) {
+		pr_err("The image is for the bootloader to restore\n");
+		error = -EINVAL;
+	}
 	if (!error)
 		error = swap_read_page(&handle, header, NULL);
 	if (!error) {

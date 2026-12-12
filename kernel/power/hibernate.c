@@ -758,6 +758,8 @@ int hibernate(void)
 			flags |= SF_PLATFORM_MODE;
 		if (nocompress)
 			flags |= SF_NOCOMPRESS_MODE;
+		else if (!IS_ENABLED(CONFIG_HIGHMEM))
+			flags |= SF_LZ4_MODE;
 		else
 		        flags |= SF_CRC32_MODE;
 

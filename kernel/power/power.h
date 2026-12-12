@@ -168,6 +168,8 @@ extern int swsusp_swap_in_use(void);
 #define SF_PLATFORM_MODE	1
 #define SF_NOCOMPRESS_MODE	2
 #define SF_CRC32_MODE	        4
+/* Encrypted LZ4 image for the bootloader, see save_image_lz4() */
+#define SF_LZ4_MODE		0x100
 
 /* kernel/power/hibernate.c */
 extern int swsusp_check(void);

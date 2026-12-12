@@ -27,6 +27,14 @@ DECLARE_HOOK(android_vh_encrypt_page,
 	TP_PROTO(void *buf),
 	TP_ARGS(buf));
 
+/*
+ * Encrypts @buf in place as page @index of the image and sets @ret on error.
+ * Called concurrently for different pages.
+ */
+DECLARE_HOOK(android_vh_encrypt_page_index,
+	TP_PROTO(void *buf, unsigned long index, int *ret),
+	TP_ARGS(buf, index, ret));
+
 DECLARE_HOOK(android_vh_init_aes_encrypt,
 	TP_PROTO(void *unused),
 	TP_ARGS(unused));
