@@ -133,6 +133,11 @@ static int panic_prep_restart(struct notifier_block *this,
 			      unsigned long event, void *ptr)
 {
 	in_panic = 1;
+	/*
+	 * Keep DDR contents (pstore) over the panic reset. Done here, as the
+	 * watchdog bite on panic resets via PS_HOLD before the restart handler.
+	 */
+	qpnp_pon_system_pwr_off(PON_POWER_OFF_WARM_RESET);
 	return NOTIFY_DONE;
 }
 
@@ -427,7 +432,7 @@ static void msm_restart_prepare(const char *cmd)
 		pr_info("Forcing a warm reset of the system\n");
 
 	/* Hard reset the PMIC unless memory contents must be maintained. */
-	if (force_warm_reboot || need_warm_reset)
+	if (force_warm_reboot || need_warm_reset || in_panic)
 		qpnp_pon_system_pwr_off(PON_POWER_OFF_WARM_RESET);
 	else
 		qpnp_pon_system_pwr_off(PON_POWER_OFF_HARD_RESET);
