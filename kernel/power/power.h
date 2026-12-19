@@ -181,6 +181,13 @@ extern void swsusp_close(fmode_t);
 extern int swsusp_unmark(void);
 #endif
 
+/* kernel/power/hibernate_log.c */
+#ifdef CONFIG_HIBERNATION_LOG
+extern void hibernate_log_save(void);
+#else
+static inline void hibernate_log_save(void) {}
+#endif
+
 struct __kernel_old_timeval;
 /* kernel/power/swsusp.c */
 extern void swsusp_show_speed(ktime_t, ktime_t, unsigned int, char *);

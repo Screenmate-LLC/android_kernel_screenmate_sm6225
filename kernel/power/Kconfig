@@ -93,6 +93,19 @@ config HIBERNATION_SNAPSHOT_DEV
 
 	  If in doubt, say Y.
 
+config HIBERNATION_LOG
+	bool "Save the kernel log to the logdump partition"
+	depends on HIBERNATION && BLOCK
+	select CRC32
+	help
+	  Once the hibernation image is written, save the kernel log into the
+	  hibernation area of the "logdump" partition. The log buffer in the
+	  image ends at the snapshot, so the messages of the image write are
+	  otherwise lost.
+
+	  Say N unless the bootloader and the log collector of the device use
+	  the same partition layout.
+
 config PM_STD_PARTITION
 	string "Default resume partition"
 	depends on HIBERNATION
