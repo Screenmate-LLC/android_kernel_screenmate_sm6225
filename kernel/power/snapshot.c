@@ -30,6 +30,8 @@
 #include <linux/slab.h>
 #include <linux/compiler.h>
 #include <linux/ktime.h>
+#include <linux/cpu.h>
+#include <linux/workqueue.h>
 #include <linux/set_memory.h>
 
 #include <linux/uaccess.h>
@@ -1490,6 +1492,135 @@ static struct memory_bitmap orig_bm;
  */
 static struct memory_bitmap copy_bm;
 
+/*
+ * After a restore the image copies are about half of the memory: freeing them
+ * page by page on one CPU takes seconds. The bitmap blocks are split between
+ * the online CPUs instead, each block is only touched by one of them.
+ */
+#define SWSUSP_FREE_MAX_WORKERS	8
+
+struct swsusp_free_work {
+	struct work_struct work;
+	unsigned int worker;
+	unsigned int workers;
+	unsigned long freed;
+};
+
+/* Both maps come from create_basic_memory_bitmaps(): the same zones, blocks */
+static bool swsusp_free_maps_match(void)
+{
+	struct mem_zone_bm_rtree *fb_zone, *fr_zone;
+
+	fb_zone = list_first_entry(&forbidden_pages_map->zones,
+				   struct mem_zone_bm_rtree, list);
+	list_for_each_entry(fr_zone, &free_pages_map->zones, list) {
+		if (list_entry_is_head(fb_zone, &forbidden_pages_map->zones, list) ||
+		    fb_zone->start_pfn != fr_zone->start_pfn ||
+		    fb_zone->end_pfn != fr_zone->end_pfn ||
+		    fb_zone->blocks != fr_zone->blocks)
+			return false;
+		fb_zone = list_next_entry(fb_zone, list);
+	}
+
+	return list_entry_is_head(fb_zone, &forbidden_pages_map->zones, list);
+}
+
+static unsigned long swsusp_free_block(unsigned long *fb, unsigned long *fr,
+				       unsigned long base_pfn,
+				       unsigned long end_pfn)
+{
+	unsigned long freed = 0;
+	unsigned int i;
+
+	for (i = 0; i < BM_BITS_PER_BLOCK / BITS_PER_LONG; i++) {
+		unsigned long bits = fb[i] & fr[i];
+
+		fb[i] &= ~bits;
+		fr[i] &= ~bits;
+		while (bits) {
+			unsigned long pfn = base_pfn + i * BITS_PER_LONG + __ffs(bits);
+			struct page *page;
+
+			bits &= bits - 1;
+			if (pfn >= end_pfn || !pfn_valid(pfn))
+				continue;
+
+			page = pfn_to_page(pfn);
+			hibernate_restore_unprotect_page(page_address(page));
+			__free_page(page);
+			freed++;
+		}
+	}
+
+	return freed;
+}
+
+static void swsusp_free_worker(struct work_struct *work)
+{
+	struct swsusp_free_work *w = container_of(work, struct swsusp_free_work,
+						  work);
+	struct mem_zone_bm_rtree *fb_zone, *fr_zone;
+	unsigned int block = 0;
+
+	fb_zone = list_first_entry(&forbidden_pages_map->zones,
+				   struct mem_zone_bm_rtree, list);
+	list_for_each_entry(fr_zone, &free_pages_map->zones, list) {
+		unsigned long pfn = fr_zone->start_pfn;
+		struct rtree_node *fb_node, *fr_node;
+
+		fb_node = list_first_entry(&fb_zone->leaves, struct rtree_node,
+					   list);
+		list_for_each_entry(fr_node, &fr_zone->leaves, list) {
+			if (block++ % w->workers == w->worker) {
+				w->freed += swsusp_free_block(fb_node->data,
+							      fr_node->data, pfn,
+							      fr_zone->end_pfn);
+				cond_resched();
+			}
+			pfn += BM_BITS_PER_BLOCK;
+			fb_node = list_next_entry(fb_node, list);
+		}
+		fb_zone = list_next_entry(fb_zone, list);
+	}
+}
+
+static bool swsusp_free_parallel(void)
+{
+	struct swsusp_free_work works[SWSUSP_FREE_MAX_WORKERS];
+	unsigned int workers, i = 0;
+	unsigned long freed = 0;
+	ktime_t start;
+	int cpu;
+
+	/* swsusp_save() frees with interrupts off */
+	if (irqs_disabled() || num_online_cpus() < 2 || !swsusp_free_maps_match())
+		return false;
+
+	start = ktime_get();
+	cpus_read_lock();
+	workers = min_t(unsigned int, num_online_cpus(), SWSUSP_FREE_MAX_WORKERS);
+	for_each_online_cpu(cpu) {
+		if (i == workers)
+			break;
+		INIT_WORK_ONSTACK(&works[i].work, swsusp_free_worker);
+		works[i].worker = i;
+		works[i].workers = workers;
+		works[i].freed = 0;
+		queue_work_on(cpu, system_highpri_wq, &works[i].work);
+		i++;
+	}
+	for (i = 0; i < workers; i++) {
+		flush_work(&works[i].work);
+		destroy_work_on_stack(&works[i].work);
+		freed += works[i].freed;
+	}
+	cpus_read_unlock();
+
+	pr_info("Freed %lu image pages on %u CPUs in %lld ms\n", freed, workers,
+		ktime_ms_delta(ktime_get(), start));
+	return true;
+}
+
 /**
  * swsusp_free - Free pages allocated for hibernation image.
  *
@@ -1501,6 +1632,9 @@ void swsusp_free(void)
 	unsigned long fb_pfn, fr_pfn;
 
 	if (!forbidden_pages_map || !free_pages_map)
+		goto out;
+
+	if (swsusp_free_parallel())
 		goto out;
 
 	memory_bm_position_reset(forbidden_pages_map);
