@@ -14,6 +14,8 @@
 
 #include <linux/arch_topology.h>
 #include <linux/arm-smccc.h>
+#include <linux/atomic.h>
+#include <linux/bitmap.h>
 #include <linux/debugfs.h>
 #include <linux/kvm_host.h>
 #include <linux/math64.h>
@@ -72,6 +74,12 @@
 #define HYPX_REG_ICH_VTR_EL2	26
 
 #define HYPX_VGIC_LRS		4
+
+/* HypX stage-2 tables cover 36 bits of IPA. */
+#define HYPX_IPA_BITS		36
+#define HYPX_REGIONS		(1UL << (HYPX_IPA_BITS - PMD_SHIFT))
+/* Pool pages a map can need: the level 2 and level 3 tables. */
+#define HYPX_MAP_TABLES		2
 
 enum hypx_sys {
 	HSYS_SCTLR_EL1,
@@ -177,6 +185,9 @@ DEFINE_STATIC_KEY_FALSE(kvm_hypx_key);
 
 /* HypX v11+ maps 2 MB stage-2 blocks: one pool page per GB, not per 2 MB. */
 static bool hypx_blocks __ro_after_init;
+
+/* Tables taken back from VMs to map other memory. */
+static atomic64_t hypx_table_evictions;
 
 /* Page-aligned, as HypX requires; every run rewrites all of it. */
 static DEFINE_PER_CPU(struct hypx_vcpu *, hypx_vcpu_page);
@@ -341,6 +352,8 @@ static int hypx_stats_show(struct seq_file *m, void *unused)
 			   t.gap_long[c]);
 	/* Stage-2 table pages left: one per 2 MB not mapped as a block. */
 	hypx_show_info(m, "pool_free", HYPX_INFO_POOL_FREE);
+	seq_printf(m, "table_evictions %lld\n",
+		   atomic64_read(&hypx_table_evictions));
 	hypx_show_info(m, "fast_path", HYPX_INFO_FAST_PATH);
 	hypx_show_info(m, "fast_cpus", HYPX_INFO_FAST_CPUS);
 	hypx_show_info(m, "fast_installs", HYPX_INFO_FAST_INSTALLS);
@@ -507,9 +520,20 @@ int kvm_hypx_s2_init(struct kvm_s2_mmu *mmu)
 	struct arm_smccc_res res;
 	long ret;
 
+	/* Freeing a table takes the 2 MB unmap of v11. */
+	if (hypx_blocks) {
+		mmu->hypx_tables = bitmap_zalloc(HYPX_REGIONS,
+						 GFP_KERNEL_ACCOUNT);
+		if (!mmu->hypx_tables)
+			return -ENOMEM;
+	}
+
 	ret = hypx_smc(HYPX_FN_VM_CREATE, 0, 0, 0, &res);
-	if (ret)
+	if (ret) {
+		bitmap_free(mmu->hypx_tables);
+		mmu->hypx_tables = NULL;
 		return hypx_errno(ret);
+	}
 	WRITE_ONCE(mmu->hypx_vm, res.a1);
 	return 0;
 }
@@ -530,6 +554,8 @@ void kvm_hypx_s2_destroy(struct kvm_s2_mmu *mmu)
 	WRITE_ONCE(mmu->hypx_vm, 0);
 	synchronize_rcu();
 	WARN_ON(hypx_smc(HYPX_FN_VM_DESTROY, vm, 0, 0, &res));
+	bitmap_free(mmu->hypx_tables);
+	mmu->hypx_tables = NULL;
 }
 
 bool kvm_hypx_has_blocks(void)
@@ -537,9 +563,67 @@ bool kvm_hypx_has_blocks(void)
 	return hypx_blocks;
 }
 
+/*
+ * Frees the table of a 2 MB region mapped in pages, other than the one of
+ * @ipa, by unmapping the region from HypX only. KVM keeps its mappings, and
+ * the guest faults the pages back in (see stage2_map_walker_try_leaf()).
+ * Called with the MMU lock held, like every map and unmap.
+ */
+static bool hypx_evict_table(struct kvm_s2_mmu *mmu, int vm, u64 ipa)
+{
+	unsigned long *tables = mmu->hypx_tables;
+	unsigned long keep = ipa >> PMD_SHIFT;
+	unsigned long region;
+	struct arm_smccc_res res;
+
+	if (!tables)
+		return false;
+
+	region = find_next_bit(tables, HYPX_REGIONS, mmu->hypx_evict_next);
+	if (region == keep)
+		region = find_next_bit(tables, HYPX_REGIONS, keep + 1);
+	if (region >= HYPX_REGIONS) {
+		region = find_first_bit(tables, HYPX_REGIONS);
+		if (region == keep)
+			region = find_next_bit(tables, HYPX_REGIONS, keep + 1);
+		if (region >= HYPX_REGIONS)
+			return false;
+	}
+
+	WARN_ON_ONCE(hypx_smc(HYPX_FN_UNMAP_PAGE, region << PMD_SHIFT, vm,
+			      PMD_SIZE, &res));
+	clear_bit(region, tables);
+	mmu->hypx_evict_next = region + 1;
+	atomic64_inc(&hypx_table_evictions);
+	return true;
+}
+
+/* Maps a page or a 2 MB block, freeing tables if the pool runs out. */
+static long hypx_map(struct kvm_s2_mmu *mmu, int vm, u64 ipa, u64 pa,
+		     u64 size)
+{
+	u32 fn = size == PMD_SIZE ? HYPX_FN_MAP_BLOCK : HYPX_FN_MAP_PAGE;
+	struct arm_smccc_res res;
+	unsigned int evicted = 0;
+	long ret;
+
+	do {
+		ret = hypx_smc(fn, ipa, (unsigned long)__va(pa), vm, &res);
+	} while (ret == HYPX_RET_NO_MEMORY && evicted++ < HYPX_MAP_TABLES &&
+		 hypx_evict_table(mmu, vm, ipa));
+
+	if (!ret && mmu->hypx_tables) {
+		/* A block replaces the region's table. */
+		if (size == PMD_SIZE)
+			clear_bit(ipa >> PMD_SHIFT, mmu->hypx_tables);
+		else
+			set_bit(ipa >> PMD_SHIFT, mmu->hypx_tables);
+	}
+	return ret;
+}
+
 int kvm_hypx_s2_map(struct kvm_s2_mmu *mmu, u64 ipa, u64 pa, u64 size)
 {
-	struct arm_smccc_res res;
 	int vm = READ_ONCE(mmu->hypx_vm);
 	u64 off;
 	long ret;
@@ -548,12 +632,10 @@ int kvm_hypx_s2_map(struct kvm_s2_mmu *mmu, u64 ipa, u64 pa, u64 size)
 		return -EINVAL;
 
 	if (size == PMD_SIZE && hypx_blocks)
-		return hypx_errno(hypx_smc(HYPX_FN_MAP_BLOCK, ipa,
-					   (unsigned long)__va(pa), vm, &res));
+		return hypx_errno(hypx_map(mmu, vm, ipa, pa, size));
 
 	for (off = 0; off < size; off += PAGE_SIZE) {
-		ret = hypx_smc(HYPX_FN_MAP_PAGE, ipa + off,
-			       (unsigned long)__va(pa + off), vm, &res);
+		ret = hypx_map(mmu, vm, ipa + off, pa + off, PAGE_SIZE);
 		if (ret) {
 			kvm_hypx_s2_unmap(mmu, ipa, off);
 			return hypx_errno(ret);
@@ -574,6 +656,8 @@ void kvm_hypx_s2_unmap(struct kvm_s2_mmu *mmu, u64 ipa, u64 size)
 	if (size == PMD_SIZE && hypx_blocks) {
 		WARN_ON_ONCE(hypx_smc(HYPX_FN_UNMAP_PAGE, ipa, vm, PMD_SIZE,
 				      &res));
+		if (mmu->hypx_tables)
+			clear_bit(ipa >> PMD_SHIFT, mmu->hypx_tables);
 		return;
 	}
 

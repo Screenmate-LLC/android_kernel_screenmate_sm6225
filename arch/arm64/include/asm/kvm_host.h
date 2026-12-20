@@ -158,6 +158,10 @@ struct kvm_s2_mmu {
 #ifdef CONFIG_KVM_HYPX
 	/* HypX VM handle, 0 when there is none */
 	int hypx_vm;
+	/* 2 MB regions HypX maps in pages, each with a table from its pool */
+	unsigned long *hypx_tables;
+	/* Where the search for a table to free starts */
+	unsigned long hypx_evict_next;
 #endif
 };
 

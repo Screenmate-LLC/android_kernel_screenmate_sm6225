@@ -684,12 +684,14 @@ static void stage2_put_pte(kvm_pte_t *ptep, struct kvm_s2_mmu *mmu, u64 addr,
 	 */
 	if (kvm_pte_valid(*ptep)) {
 #ifndef __KVM_NVHE_HYPERVISOR__
-		if (kvm_hypx_enabled() && !kvm_pte_table(*ptep, level)) {
-			u64 granule = kvm_granule_size(level);
+		u64 granule = kvm_granule_size(level);
 
+		/* An emptied last-level table: HypX frees its copy too. */
+		if (kvm_hypx_enabled() &&
+		    (!kvm_pte_table(*ptep, level) ||
+		     (granule == PMD_SIZE && kvm_hypx_has_blocks())))
 			kvm_hypx_s2_unmap(mmu, ALIGN_DOWN(addr, granule),
 					  granule);
-		}
 #endif
 		kvm_clear_pte(ptep);
 		kvm_call_hyp(__kvm_tlb_flush_vmid_ipa, mmu, addr, level);
@@ -742,8 +744,16 @@ static int stage2_map_walker_try_leaf(u64 addr, u64 end, u32 level,
 		 * the vCPU will exit one more time from guest if still needed
 		 * and then go through the path of relaxing permissions.
 		 */
-		if (!stage2_pte_needs_update(old, new))
+		if (!stage2_pte_needs_update(old, new)) {
+#ifndef __KVM_NVHE_HYPERVISOR__
+			/* HypX may have dropped it to free a table: remap. */
+			if (kvm_hypx_enabled() && kvm_pte_valid(new) &&
+			    (new & KVM_PTE_LEAF_ATTR_LO_S2_S2AP_W))
+				return kvm_hypx_s2_map(data->mmu, addr, phys,
+						       granule) ?: -EAGAIN;
+#endif
 			return -EAGAIN;
+		}
 
 		/*
 		 * If we're only changing software bits, then we don't need to
