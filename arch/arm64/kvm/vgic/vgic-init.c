@@ -528,7 +528,11 @@ int kvm_vgic_hyp_init(void)
 	if (!gic_kvm_info)
 		return -ENODEV;
 
-	has_mask = !gic_kvm_info->no_maint_irq_mask;
+	/*
+	 * HypX enables and drains the maintenance interrupt around each run,
+	 * so the host never takes it.
+	 */
+	has_mask = !gic_kvm_info->no_maint_irq_mask && !kvm_hypx_enabled();
 
 	if (has_mask && !gic_kvm_info->maint_irq) {
 		kvm_err("No vgic maintenance irq\n");

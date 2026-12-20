@@ -42,11 +42,19 @@ struct arch_timer_context {
 	/* Duplicated state from arch_timer.c for convenience */
 	u32				host_timer_irq;
 	u32				host_timer_irq_flags;
+
+#ifdef CONFIG_KVM_HYPX
+	/* Guest timer state of the last kvm_timer_hypx_sync() evaluation */
+	u64				hypx_ctl;
+	u64				hypx_cval;
+	u64				hypx_offset;
+#endif
 };
 
 struct timer_map {
 	struct arch_timer_context *direct_vtimer;
 	struct arch_timer_context *direct_ptimer;
+	struct arch_timer_context *emul_vtimer;
 	struct arch_timer_context *emul_ptimer;
 };
 
@@ -65,6 +73,9 @@ int kvm_timer_enable(struct kvm_vcpu *vcpu);
 int kvm_timer_vcpu_reset(struct kvm_vcpu *vcpu);
 void kvm_timer_vcpu_init(struct kvm_vcpu *vcpu);
 void kvm_timer_sync_user(struct kvm_vcpu *vcpu);
+void kvm_timer_hypx_sync(struct kvm_vcpu *vcpu);
+bool kvm_timer_hypx_mask(struct kvm_vcpu *vcpu);
+void kvm_timer_hypx_unmask(void);
 bool kvm_timer_should_notify_user(struct kvm_vcpu *vcpu);
 void kvm_timer_update_run(struct kvm_vcpu *vcpu);
 void kvm_timer_vcpu_terminate(struct kvm_vcpu *vcpu);

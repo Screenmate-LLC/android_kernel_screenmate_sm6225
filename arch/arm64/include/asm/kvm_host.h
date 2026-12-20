@@ -26,6 +26,7 @@
 #include <asm/fpsimd.h>
 #include <asm/kvm.h>
 #include <asm/kvm_asm.h>
+#include <asm/kvm_hypx.h>
 
 #define __KVM_HAVE_ARCH_INTC_INITIALIZED
 
@@ -153,6 +154,11 @@ struct kvm_s2_mmu {
 	int __percpu *last_vcpu_ran;
 
 	struct kvm_arch *arch;
+
+#ifdef CONFIG_KVM_HYPX
+	/* HypX VM handle, 0 when there is none */
+	int hypx_vm;
+#endif
 };
 
 struct kvm_arch_memory_slot {
@@ -758,9 +764,14 @@ void kvm_arm_resume_guest(struct kvm *kvm);
 	({								\
 		struct arm_smccc_res res;				\
 									\
-		arm_smccc_1_1_hvc(KVM_HOST_SMCCC_FUNC(f),		\
-				  ##__VA_ARGS__, &res);			\
-		WARN_ON(res.a0 != SMCCC_RET_SUCCESS);			\
+		if (kvm_hypx_enabled()) {				\
+			res.a1 = kvm_hypx_call(__KVM_HOST_SMCCC_FUNC_##f, \
+					       __hypx_args(__VA_ARGS__)); \
+		} else {						\
+			arm_smccc_1_1_hvc(KVM_HOST_SMCCC_FUNC(f),	\
+					  ##__VA_ARGS__, &res);		\
+			WARN_ON(res.a0 != SMCCC_RET_SUCCESS);		\
+		}							\
 									\
 		res.a1;							\
 	})

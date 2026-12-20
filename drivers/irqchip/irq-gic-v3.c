@@ -2177,7 +2177,9 @@ static int __init gic_of_init(struct device_node *node, struct device_node *pare
 
 	gic_populate_ppi_partitions(node);
 
-	if (static_branch_likely(&supports_deactivate_key))
+	/* KVM over HypX runs with EOImode 0: it maps no physical interrupt. */
+	if (static_branch_likely(&supports_deactivate_key) ||
+	    IS_ENABLED(CONFIG_KVM_HYPX))
 		gic_of_setup_kvm_info(node);
 	return 0;
 

@@ -54,6 +54,17 @@ config NVHE_EL2_DEBUG
 
 	  If unsure, say N.
 
+config KVM_HYPX
+	bool "KVM over the HypX extension of QHEE"
+	depends on KVM && ARM_GIC_V3
+	help
+	  Run KVM guests through HypX, an extension of Qualcomm's QHEE
+	  hypervisor, when the kernel boots at EL1 and the KVM hyp code
+	  can't be installed. HypX switches the vCPUs and keeps their
+	  stage-2 page tables; KVM does everything else.
+
+	  If unsure, say N.
+
 config KVM_S2MPU
 	bool "Stage-2 Memory Protection Unit support"
 	depends on KVM

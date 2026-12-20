@@ -148,10 +148,21 @@ u64 kvm_phys_timer_read(void)
 
 static void get_timer_map(struct kvm_vcpu *vcpu, struct timer_map *map)
 {
+	map->emul_vtimer = NULL;
+
 	if (has_vhe()) {
 		map->direct_vtimer = vcpu_vtimer(vcpu);
 		map->direct_ptimer = vcpu_ptimer(vcpu);
 		map->emul_ptimer = NULL;
+	} else if (kvm_hypx_enabled()) {
+		/*
+		 * The host keeps the EL1 virtual timer: HypX switches it with
+		 * each run, so KVM watches the guest's copy in between.
+		 */
+		map->direct_vtimer = NULL;
+		map->direct_ptimer = NULL;
+		map->emul_vtimer = vcpu_vtimer(vcpu);
+		map->emul_ptimer = vcpu_ptimer(vcpu);
 	} else {
 		map->direct_vtimer = vcpu_vtimer(vcpu);
 		map->direct_ptimer = NULL;
@@ -360,6 +371,7 @@ bool kvm_timer_is_pending(struct kvm_vcpu *vcpu)
 
 	return kvm_timer_should_fire(map.direct_vtimer) ||
 	       kvm_timer_should_fire(map.direct_ptimer) ||
+	       kvm_timer_should_fire(map.emul_vtimer) ||
 	       kvm_timer_should_fire(map.emul_ptimer);
 }
 
@@ -416,6 +428,8 @@ static void timer_emulate(struct arch_timer_context *ctx)
 	 * scheduled for the future.  If the timer cannot fire at all,
 	 * then we also don't need a soft timer.
 	 */
+	if (should_fire)
+		return;
 	if (!kvm_timer_irq_can_fire(ctx)) {
 		soft_timer_cancel(&ctx->hrtimer);
 		return;
@@ -486,6 +500,7 @@ static void kvm_timer_blocking(struct kvm_vcpu *vcpu)
 	 */
 	if (!kvm_timer_irq_can_fire(map.direct_vtimer) &&
 	    !kvm_timer_irq_can_fire(map.direct_ptimer) &&
+	    !kvm_timer_irq_can_fire(map.emul_vtimer) &&
 	    !kvm_timer_irq_can_fire(map.emul_ptimer))
 		return;
 
@@ -610,22 +625,27 @@ void kvm_timer_vcpu_load(struct kvm_vcpu *vcpu)
 
 	get_timer_map(vcpu, &map);
 
-	if (static_branch_likely(&has_gic_active_state)) {
-		kvm_timer_vcpu_load_gic(map.direct_vtimer);
-		if (map.direct_ptimer)
-			kvm_timer_vcpu_load_gic(map.direct_ptimer);
-	} else {
-		kvm_timer_vcpu_load_nogic(vcpu);
-	}
+	if (map.direct_vtimer) {
+		if (static_branch_likely(&has_gic_active_state)) {
+			kvm_timer_vcpu_load_gic(map.direct_vtimer);
+			if (map.direct_ptimer)
+				kvm_timer_vcpu_load_gic(map.direct_ptimer);
+		} else {
+			kvm_timer_vcpu_load_nogic(vcpu);
+		}
 
-	set_cntvoff(timer_get_offset(map.direct_vtimer));
+		set_cntvoff(timer_get_offset(map.direct_vtimer));
+	}
 
 	kvm_timer_unblocking(vcpu);
 
-	timer_restore_state(map.direct_vtimer);
+	if (map.direct_vtimer)
+		timer_restore_state(map.direct_vtimer);
 	if (map.direct_ptimer)
 		timer_restore_state(map.direct_ptimer);
 
+	if (map.emul_vtimer)
+		timer_emulate(map.emul_vtimer);
 	if (map.emul_ptimer)
 		timer_emulate(map.emul_ptimer);
 }
@@ -658,7 +678,8 @@ void kvm_timer_vcpu_put(struct kvm_vcpu *vcpu)
 
 	get_timer_map(vcpu, &map);
 
-	timer_save_state(map.direct_vtimer);
+	if (map.direct_vtimer)
+		timer_save_state(map.direct_vtimer);
 	if (map.direct_ptimer)
 		timer_save_state(map.direct_ptimer);
 
@@ -671,6 +692,8 @@ void kvm_timer_vcpu_put(struct kvm_vcpu *vcpu)
 	 * In any case, we re-schedule the hrtimer for the physical timer when
 	 * coming back to the VCPU thread in kvm_timer_vcpu_load().
 	 */
+	if (map.emul_vtimer)
+		soft_timer_cancel(&map.emul_vtimer->hrtimer);
 	if (map.emul_ptimer)
 		soft_timer_cancel(&map.emul_ptimer->hrtimer);
 
@@ -709,11 +732,61 @@ void kvm_timer_sync_user(struct kvm_vcpu *vcpu)
 {
 	struct arch_timer_cpu *timer = vcpu_timer(vcpu);
 
-	if (unlikely(!timer->enabled))
+	if (unlikely(!timer->enabled) || kvm_hypx_enabled())
 		return;
 
 	if (unlikely(!irqchip_in_kernel(vcpu->kvm)))
 		unmask_vtimer_irq_user(vcpu);
+}
+
+/* After a HypX run, as the guest may have reprogrammed its virtual timer */
+void kvm_timer_hypx_sync(struct kvm_vcpu *vcpu)
+{
+	struct arch_timer_cpu *timer = vcpu_timer(vcpu);
+	struct arch_timer_context *ctx = vcpu_vtimer(vcpu);
+	u64 ctl, cval, offset;
+
+	if (unlikely(!timer->enabled))
+		return;
+
+	/*
+	 * Most exits leave the guest timer alone: the last evaluation then
+	 * still holds (the IRQ is up, the hrtimer is armed, or the timer
+	 * can't fire), and re-arming the hrtimer would only cost time.
+	 */
+	ctl = timer_get_ctl(ctx);
+	cval = timer_get_cval(ctx);
+	offset = timer_get_offset(ctx);
+	if (ctl == ctx->hypx_ctl && cval == ctx->hypx_cval &&
+	    offset == ctx->hypx_offset &&
+	    (ctx->irq.level || hrtimer_active(&ctx->hrtimer) ||
+	     !kvm_timer_irq_can_fire(ctx)))
+		return;
+
+	ctx->hypx_ctl = ctl;
+	ctx->hypx_cval = cval;
+	ctx->hypx_offset = offset;
+	timer_emulate(ctx);
+}
+
+/*
+ * The guest's virtual timer drives the host's own PPI under HypX. Once it
+ * has fired, entering the guest would assert the PPI and exit again before
+ * the guest takes the virtual interrupt, so the PPI stays masked for runs
+ * where that interrupt is pending.
+ */
+bool kvm_timer_hypx_mask(struct kvm_vcpu *vcpu)
+{
+	if (!vcpu_vtimer(vcpu)->irq.level)
+		return false;
+
+	irq_set_irqchip_state(host_vtimer_irq, IRQCHIP_STATE_MASKED, true);
+	return true;
+}
+
+void kvm_timer_hypx_unmask(void)
+{
+	irq_set_irqchip_state(host_vtimer_irq, IRQCHIP_STATE_MASKED, false);
 }
 
 int kvm_timer_vcpu_reset(struct kvm_vcpu *vcpu)
@@ -737,12 +810,15 @@ int kvm_timer_vcpu_reset(struct kvm_vcpu *vcpu)
 		kvm_timer_update_irq(vcpu, false, vcpu_ptimer(vcpu));
 
 		if (irqchip_in_kernel(vcpu->kvm)) {
-			kvm_vgic_reset_mapped_irq(vcpu, map.direct_vtimer->irq.irq);
+			if (map.direct_vtimer)
+				kvm_vgic_reset_mapped_irq(vcpu, map.direct_vtimer->irq.irq);
 			if (map.direct_ptimer)
 				kvm_vgic_reset_mapped_irq(vcpu, map.direct_ptimer->irq.irq);
 		}
 	}
 
+	if (map.emul_vtimer)
+		soft_timer_cancel(&map.emul_vtimer->hrtimer);
 	if (map.emul_ptimer)
 		soft_timer_cancel(&map.emul_ptimer->hrtimer);
 
@@ -1121,6 +1197,12 @@ int kvm_timer_hyp_init(bool has_gic)
 		return -ENODEV;
 	}
 
+	/* The timer interrupts stay the host's: both guest timers are emulated. */
+	if (kvm_hypx_enabled()) {
+		host_vtimer_irq = info->virtual_irq;
+		return 0;
+	}
+
 	err = kvm_irq_init(info);
 	if (err)
 		return err;
@@ -1254,6 +1336,9 @@ int kvm_timer_enable(struct kvm_vcpu *vcpu)
 	}
 
 	get_timer_map(vcpu, &map);
+
+	if (!map.direct_vtimer)
+		goto no_vgic;
 
 	ret = kvm_vgic_map_phys_irq(vcpu,
 				    map.direct_vtimer->host_timer_irq,

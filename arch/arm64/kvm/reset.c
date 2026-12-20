@@ -163,7 +163,8 @@ static bool vcpu_allowed_register_width(struct kvm_vcpu *vcpu)
 	int i;
 
 	is32bit = vcpu_has_feature(vcpu, KVM_ARM_VCPU_EL1_32BIT);
-	if (!cpus_have_const_cap(ARM64_HAS_32BIT_EL1) && is32bit)
+	if ((!cpus_have_const_cap(ARM64_HAS_32BIT_EL1) || kvm_hypx_enabled()) &&
+	    is32bit)
 		return false;
 
 	/* MTE is incompatible with AArch32 */
@@ -318,6 +319,10 @@ int kvm_set_ipa_limit(void)
 	 */
 	if (PAGE_SIZE != SZ_64K)
 		parange = min(parange, (unsigned int)ID_AA64MMFR0_PARANGE_48);
+
+	/* HypX stage-2 tables cover 36 bits of IPA. */
+	if (kvm_hypx_enabled())
+		parange = min(parange, (unsigned int)ID_AA64MMFR0_PARANGE_36);
 
 	/*
 	 * Check with ARMv8.5-GTG that our PAGE_SIZE is supported at

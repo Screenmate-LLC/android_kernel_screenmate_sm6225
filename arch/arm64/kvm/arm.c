@@ -278,7 +278,8 @@ static int kvm_check_extension(struct kvm *kvm, long ext)
 		r = kvm_arm_pvtime_supported();
 		break;
 	case KVM_CAP_ARM_EL1_32BIT:
-		r = cpus_have_const_cap(ARM64_HAS_32BIT_EL1);
+		r = cpus_have_const_cap(ARM64_HAS_32BIT_EL1) &&
+		    !kvm_hypx_enabled();
 		break;
 	case KVM_CAP_GUEST_DEBUG_HW_BPS:
 		r = get_num_brps();
@@ -1030,7 +1031,9 @@ int kvm_arch_vcpu_ioctl_run(struct kvm_vcpu *vcpu)
 		 * we don't want vtimer interrupts to race with syncing the
 		 * timer virtual interrupt state.
 		 */
-		if (static_branch_unlikely(&userspace_irqchip_in_use))
+		if (kvm_hypx_enabled())
+			kvm_timer_hypx_sync(vcpu);
+		else if (static_branch_unlikely(&userspace_irqchip_in_use))
 			kvm_timer_sync_user(vcpu);
 
 		kvm_arch_vcpu_ctxsync_fp(vcpu);
@@ -1690,7 +1693,7 @@ static void cpu_init_hyp_mode(void)
 
 static void cpu_hyp_reset(void)
 {
-	if (!is_kernel_in_hyp_mode())
+	if (!is_kernel_in_hyp_mode() && !kvm_hypx_enabled())
 		__hyp_reset_vectors();
 }
 
@@ -1727,6 +1730,9 @@ static void cpu_set_hyp_vector(void)
 
 static void cpu_hyp_init_context(void)
 {
+	if (kvm_hypx_enabled())
+		return;
+
 	kvm_init_host_cpu_context(&this_cpu_ptr_hyp_sym(kvm_host_data)->host_ctxt);
 
 	if (!is_kernel_in_hyp_mode())
@@ -1735,7 +1741,8 @@ static void cpu_hyp_init_context(void)
 
 static void cpu_hyp_init_features(void)
 {
-	cpu_set_hyp_vector();
+	if (!kvm_hypx_enabled())
+		cpu_set_hyp_vector();
 	kvm_arm_init_debug();
 
 	if (is_kernel_in_hyp_mode())
@@ -2247,6 +2254,23 @@ void kvm_arch_irq_bypass_start(struct irq_bypass_consumer *cons)
 	kvm_arm_resume_guest(irqfd->kvm);
 }
 
+/* QHEE owns EL2: run on HypX instead of the KVM hyp code. */
+static int kvm_hypx_arch_init(void)
+{
+	int err;
+
+	err = kvm_set_ipa_limit();
+	if (err)
+		return err;
+
+	err = init_subsystems();
+	if (err)
+		return err;
+
+	kvm_info("HypX mode initialized successfully\n");
+	return 0;
+}
+
 /**
  * Initialize Hyp-mode and memory mappings on all CPUs.
  */
@@ -2256,6 +2280,9 @@ int kvm_arch_init(void *opaque)
 	bool in_hyp_mode;
 
 	if (!is_hyp_mode_available()) {
+		if (kvm_get_mode() != KVM_MODE_NONE && kvm_hypx_probe())
+			return kvm_hypx_arch_init();
+
 		kvm_info("HYP mode not available\n");
 		return -ENODEV;
 	}

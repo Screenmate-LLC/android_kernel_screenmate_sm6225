@@ -8,6 +8,7 @@
  */
 
 #include <linux/bitfield.h>
+#include <asm/kvm_hypx.h>
 #include <asm/kvm_pgtable.h>
 #include <asm/stage2_pgtable.h>
 
@@ -682,6 +683,14 @@ static void stage2_put_pte(kvm_pte_t *ptep, struct kvm_s2_mmu *mmu, u64 addr,
 	 * TLB maintenance if it was valid.
 	 */
 	if (kvm_pte_valid(*ptep)) {
+#ifndef __KVM_NVHE_HYPERVISOR__
+		if (kvm_hypx_enabled() && !kvm_pte_table(*ptep, level)) {
+			u64 granule = kvm_granule_size(level);
+
+			kvm_hypx_s2_unmap(mmu, ALIGN_DOWN(addr, granule),
+					  granule);
+		}
+#endif
 		kvm_clear_pte(ptep);
 		kvm_call_hyp(__kvm_tlb_flush_vmid_ipa, mmu, addr, level);
 	}
@@ -752,6 +761,17 @@ static int stage2_map_walker_try_leaf(u64 addr, u64 end, u32 level,
 					       granule);
 	if (mm_ops->icache_inval_pou && stage2_pte_executable(new))
 		mm_ops->icache_inval_pou(kvm_pte_follow(new, mm_ops), granule);
+
+#ifndef __KVM_NVHE_HYPERVISOR__
+	/* HypX maps read-write pages only; others fault back in. */
+	if (kvm_hypx_enabled() && kvm_pte_valid(new) &&
+	    (new & KVM_PTE_LEAF_ATTR_LO_S2_S2AP_W)) {
+		int ret = kvm_hypx_s2_map(data->mmu, addr, phys, granule);
+
+		if (ret)
+			return ret;
+	}
+#endif
 
 	if (stage2_pte_is_counted(new))
 		mm_ops->get_page(ptep);

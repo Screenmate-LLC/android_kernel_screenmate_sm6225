@@ -403,7 +403,8 @@ int kvm_share_hyp(void *from, void *to)
 	u64 pfn;
 	int ret;
 
-	if (is_kernel_in_hyp_mode())
+	/* HypX takes everything it needs through the vCPU page. */
+	if (is_kernel_in_hyp_mode() || kvm_hypx_enabled())
 		return 0;
 
 	/*
@@ -434,7 +435,8 @@ void kvm_unshare_hyp(void *from, void *to)
 	phys_addr_t start, end, cur;
 	u64 pfn;
 
-	if (is_kernel_in_hyp_mode() || kvm_host_owns_hyp_mappings() || !from)
+	if (is_kernel_in_hyp_mode() || kvm_hypx_enabled() ||
+	    kvm_host_owns_hyp_mappings() || !from)
 		return;
 
 	start = ALIGN_DOWN(__pa(from), PAGE_SIZE);
@@ -726,11 +728,19 @@ int kvm_init_stage2_mmu(struct kvm *kvm, struct kvm_s2_mmu *mmu, unsigned long t
 	for_each_possible_cpu(cpu)
 		*per_cpu_ptr(mmu->last_vcpu_ran, cpu) = -1;
 
+	if (kvm_hypx_enabled()) {
+		err = kvm_hypx_s2_init(mmu);
+		if (err)
+			goto out_free_last_ran;
+	}
+
 	mmu->pgt = pgt;
 	mmu->pgd_phys = __pa(pgt->pgd);
 	WRITE_ONCE(mmu->vmid.vmid_gen, 0);
 	return 0;
 
+out_free_last_ran:
+	free_percpu(mmu->last_vcpu_ran);
 out_destroy_pgtable:
 	kvm_pgtable_stage2_destroy(pgt);
 out_free_pgtable:
@@ -824,6 +834,8 @@ void kvm_free_stage2_pgd(struct kvm_s2_mmu *mmu)
 	spin_unlock(&kvm->mmu_lock);
 
 	if (pgt) {
+		if (kvm_hypx_enabled())
+			kvm_hypx_s2_destroy(mmu);
 		kvm_pgtable_stage2_destroy(pgt);
 		kfree(pgt);
 	}
@@ -1333,7 +1345,8 @@ static int user_mem_abort(struct kvm_vcpu *vcpu, phys_addr_t fault_ipa,
 	 * logging_active is guaranteed to never be true for VM_PFNMAP
 	 * memslots.
 	 */
-	if (logging_active) {
+	/* HypX maps pages, and 2 MB blocks if it has them. */
+	if (logging_active || (kvm_hypx_enabled() && !kvm_hypx_has_blocks())) {
 		force_pte = true;
 		vma_shift = PAGE_SHIFT;
 	} else {
@@ -1345,7 +1358,9 @@ static int user_mem_abort(struct kvm_vcpu *vcpu, phys_addr_t fault_ipa,
 	switch (vma_shift) {
 #ifndef __PAGETABLE_PMD_FOLDED
 	case PUD_SHIFT:
-		if (fault_supports_stage2_huge_mapping(memslot, hva, PUD_SIZE))
+		/* HypX blocks are 2 MB at most. */
+		if (!kvm_hypx_enabled() &&
+		    fault_supports_stage2_huge_mapping(memslot, hva, PUD_SIZE))
 			break;
 		fallthrough;
 #endif
@@ -1383,8 +1398,13 @@ static int user_mem_abort(struct kvm_vcpu *vcpu, phys_addr_t fault_ipa,
 	mmu_seq = vcpu->kvm->mmu_notifier_seq;
 	mmap_read_unlock(current->mm);
 
+	/*
+	 * HypX maps every page writable and executable: never hand it a
+	 * page that isn't the guest's own (zero page, shared COW page).
+	 */
 	pfn = __gfn_to_pfn_memslot(memslot, gfn, false, NULL,
-				   write_fault, &writable, NULL);
+				   write_fault || kvm_hypx_enabled(),
+				   &writable, NULL);
 	if (pfn == KVM_PFN_ERR_HWPOISON) {
 		kvm_send_hwpoison_signal(hva, vma_shift);
 		return 0;
@@ -1414,6 +1434,11 @@ static int user_mem_abort(struct kvm_vcpu *vcpu, phys_addr_t fault_ipa,
 
 	if (exec_fault && device)
 		return -ENOEXEC;
+
+	if (kvm_hypx_enabled() && (device || !writable)) {
+		kvm_release_pfn_clean(pfn);
+		return -EFAULT;
+	}
 
 	spin_lock(&kvm->mmu_lock);
 	pgt = vcpu->arch.hw_mmu->pgt;
@@ -1457,6 +1482,10 @@ static int user_mem_abort(struct kvm_vcpu *vcpu, phys_addr_t fault_ipa,
 	if (device)
 		prot |= KVM_PGTABLE_PROT_DEVICE;
 	else if (cpus_have_const_cap(ARM64_HAS_CACHE_DIC))
+		prot |= KVM_PGTABLE_PROT_X;
+
+	/* What HypX maps: the I-cache maintenance comes with the mapping. */
+	if (kvm_hypx_enabled())
 		prot |= KVM_PGTABLE_PROT_X;
 
 	/*
@@ -1654,6 +1683,13 @@ bool kvm_set_spte_gfn(struct kvm *kvm, struct kvm_gfn_range *range)
 
 	WARN_ON(range->end - range->start != 1);
 
+	/* HypX can't map read-only: let the guest fault the page back. */
+	if (kvm_hypx_enabled()) {
+		kvm_pgtable_stage2_unmap(kvm->arch.mmu.pgt,
+					 range->start << PAGE_SHIFT, PAGE_SIZE);
+		return false;
+	}
+
 	ret = sanitise_mte_tags(kvm, pfn, PAGE_SIZE);
 	if (ret)
 		return false;
@@ -1840,6 +1876,11 @@ int kvm_arch_prepare_memory_region(struct kvm *kvm,
 	if (change != KVM_MR_CREATE && change != KVM_MR_MOVE &&
 			change != KVM_MR_FLAGS_ONLY)
 		return 0;
+
+	/* HypX maps pages read-write, with no dirty tracking. */
+	if (kvm_hypx_enabled() &&
+	    (mem->flags & (KVM_MEM_READONLY | KVM_MEM_LOG_DIRTY_PAGES)))
+		return -EINVAL;
 
 	/*
 	 * Prevent userspace from creating a memory region outside of the IPA
