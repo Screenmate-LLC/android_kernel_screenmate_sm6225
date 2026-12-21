@@ -21,6 +21,7 @@
 #include <linux/qcom_scm.h>
 #include <linux/nvmem-consumer.h>
 #include <linux/panic_notifier.h>
+#include <linux/suspend.h>
 #include <asm/cacheflush.h>
 #include <asm/system_misc.h>
 #include <asm/memory.h>
@@ -62,6 +63,7 @@ static int download_mode;
 static struct kobject dload_kobj;
 
 static int in_panic;
+static bool in_hibernation;
 static int dload_type = SCM_DLOAD_FULLDUMP;
 static void *dload_mode_addr;
 static bool dload_mode_enabled;
@@ -143,6 +145,33 @@ static int panic_prep_restart(struct notifier_block *this,
 
 static struct notifier_block panic_blk = {
 	.notifier_call	= panic_prep_restart,
+};
+
+/*
+ * A reset in the middle of hibernation is a failure: keep DDR contents over
+ * it, as over a panic. ABL sets the same before it restores an image, and
+ * the restored kernel gets here at the end of its resume. The power-off that
+ * ends the image creation sets its own reset type, the restart is warm.
+ */
+static int hibernation_prep_restart(struct notifier_block *this,
+				    unsigned long event, void *ptr)
+{
+	switch (event) {
+	case PM_HIBERNATION_PREPARE:
+		in_hibernation = true;
+		qpnp_pon_system_pwr_off(PON_POWER_OFF_WARM_RESET);
+		break;
+	case PM_POST_HIBERNATION:
+		in_hibernation = false;
+		qpnp_pon_system_pwr_off(PON_POWER_OFF_HARD_RESET);
+		break;
+	}
+
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block hibernation_blk = {
+	.notifier_call	= hibernation_prep_restart,
 };
 
 static void set_dload_mode(int on)
@@ -431,6 +460,12 @@ static void msm_restart_prepare(const char *cmd)
 	if (force_warm_reboot)
 		pr_info("Forcing a warm reset of the system\n");
 
+	/* The hibernation reboot: ABL restores the image right away */
+	if (in_hibernation) {
+		need_warm_reset = true;
+		qpnp_pon_set_restart_reason(PON_RESTART_REASON_HIBERNATION);
+	}
+
 	/* Hard reset the PMIC unless memory contents must be maintained. */
 	if (force_warm_reboot || need_warm_reset || in_panic)
 		qpnp_pon_system_pwr_off(PON_POWER_OFF_WARM_RESET);
@@ -573,6 +608,7 @@ static int msm_restart_probe(struct platform_device *pdev)
 	restart_nb.notifier_call = do_msm_restart;
 	restart_nb.priority = 200;
 	register_restart_handler(&restart_nb);
+	register_pm_notifier(&hibernation_blk);
 
 	set_dload_mode(download_mode);
 	if (!download_mode)
@@ -615,6 +651,7 @@ pure_initcall(msm_restart_init);
 
 static __exit void msm_restart_exit(void)
 {
+	unregister_pm_notifier(&hibernation_blk);
 	platform_driver_unregister(&msm_restart_driver);
 }
 module_exit(msm_restart_exit);
